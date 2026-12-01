@@ -53,10 +53,17 @@ def _sort_pins(pins):
     return sorted(pins, key=key)
 
 
+SHAPED = GATES | {"NOT", "BUF"}  # drawn with distinctive (ANSI) shapes when gate_style="ansi"
+PIN_W = 12                       # width reserved for each input/output lead
+
+
 class Renderer:
     def __init__(self, m: Module, rankdir="LR", splines="spline", show_names=True,
-                 show_widths=True, highlight: set[str] | None = None):
+                 show_widths=True, highlight: set[str] | None = None, gate_style: str = "iec"):
         self.m = m
+        # "ansi": gates get a placeholder box that the browser viewer replaces with the
+        # distinctive gate outline (see zoom_view.py). Only for left-to-right layouts.
+        self.ansi = gate_style == "ansi" and rankdir == "LR"
         self.rankdir = rankdir
         self.splines = splines
         self.show_names = show_names
@@ -92,6 +99,28 @@ class Renderer:
         return self.cid(c), "o_" + pin
 
     # -- cell labels
+    def gate_label(self, c: Cell) -> str:
+        """Invisible pin cells around one filled body cell; the viewer redraws the body."""
+        t = c.type
+        ins = _sort_pins(list(c.inputs))
+        rows = max(len(ins), 1)
+        row_h = 16 if rows > 2 else 18
+        h = max(row_h * rows, 30 if t not in ("NOT", "BUF") else 26)
+        w = 30 if t in ("NOT", "BUF") else max(38, round(h * 0.9))
+        row = h // rows
+        fill = "#FFE066" if c.name in self.highlight else FILL["gate"]
+        out_pin = next(iter(c.outputs))
+        cells = []
+        for i in range(rows):
+            pin = f' PORT="i_{_e(ins[i])}"' if i < len(ins) else ""
+            mid = ""
+            if i == 0:
+                mid = (f'<TD ROWSPAN="{rows}" BGCOLOR="{fill}" WIDTH="{w}" HEIGHT="{row * rows}">'
+                       f'</TD><TD ROWSPAN="{rows}" PORT="o_{_e(out_pin)}" WIDTH="{PIN_W}"></TD>')
+            cells.append(f'<TR><TD{pin} WIDTH="{PIN_W}" HEIGHT="{row}" FIXEDSIZE="TRUE"></TD>{mid}</TR>')
+        return ('<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0">'
+                + "".join(cells) + "</TABLE>>")
+
     def cell_label(self, c: Cell) -> str:
         t = c.type
         fam = _family(t)
@@ -205,6 +234,12 @@ class Renderer:
                 txt = f"{w}'d{v}" if w > 1 else f"1'b{v}"
                 g.append(f'  {_q(self.cid(c))} [shape=plaintext, fontsize=9, fontcolor="#7C3AED", '
                          f'label={_q(txt)}, margin=0, height=0.2];')
+                continue
+            if self.ansi and c.type in SHAPED:
+                rows = max(len(c.inputs), 1)
+                gid = f"hdlgate~{c.type}~{rows}~{PIN_W}~{c.name}"
+                g.append(f"  {_q(self.cid(c))} [shape=plain, id={_q(gid)}, "
+                         f"tooltip={_q(c.name + ' (' + c.type + ')')}, label={self.gate_label(c)}];")
                 continue
             g.append(f"  {_q(self.cid(c))} [shape=plain, label={self.cell_label(c)}];")
         # edges

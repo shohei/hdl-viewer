@@ -7,7 +7,7 @@ import streamlit.components.v1 as components
 
 GRAPHVIZ_JS = "https://cdn.jsdelivr.net/npm/@hpcc-js/wasm-graphviz@1.32.0/dist/index.js"
 
-_HTML = """<!DOCTYPE html>
+_HTML = r"""<!DOCTYPE html>
 <html><head><meta charset="utf-8">
 <style>
   html, body { margin: 0; height: 100%; font-family: "Source Sans Pro", Helvetica, sans-serif; }
@@ -39,6 +39,7 @@ _HTML = """<!DOCTYPE html>
 </div>
 <script type="module">
 const DOT = __DOT__;
+const ORTHO = __ORTHO__, TB = __TB__;
 const box = document.getElementById("box"), view = document.getElementById("view");
 let svg, vb0, vb;
 try {
@@ -50,6 +51,8 @@ try {
     String(e && e.message || e).replace(/</g, "&lt;") + "</div>";
 }
 svg = view.querySelector("svg");
+if (svg) decorateGates(svg);
+if (svg && ORTHO) orthogonalize(svg, TB);
 if (svg) {
   const b = svg.viewBox.baseVal;
   vb0 = { x: b.x, y: b.y, w: b.width, h: b.height };
@@ -57,6 +60,221 @@ if (svg) {
   svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
   fit();
 }
+// Redraw every wire with horizontal and vertical segments only.  Graphviz's own route (laid out
+// with splines=polyline) is kept as a guide: each leg between two of its vertices becomes
+// "along the rank axis -> across in the gap between node columns -> along again".  Vertical runs
+// in the same gap get separate tracks; branches of one net (same source pin) share a track, and
+// T-junctions get a dot.
+function orthogonalize(svg, tb) {
+  const NS = "http://www.w3.org/2000/svg";
+  // (u, v): u runs along the ranks (x for left->right, y for top->bottom), v across them
+  const toUV = (x, y) => tb ? { u: y, v: x } : { u: x, v: y };
+  const toXY = (p) => tb ? [p.v, p.u] : [p.u, p.v];
+  const near = (a, b) => Math.abs(a - b) < 0.6;
+
+  // node columns along u, and the gaps between them
+  const spans = [], boxes = [];
+  for (const g of svg.querySelectorAll("g.node")) {
+    const b = g.getBBox();
+    if (!(b.width > 0 && b.height > 0)) continue;
+    spans.push(tb ? [b.y, b.y + b.height] : [b.x, b.x + b.width]);
+    boxes.push(tb ? { u0: b.y, u1: b.y + b.height, v0: b.x, v1: b.x + b.width }
+                  : { u0: b.x, u1: b.x + b.width, v0: b.y, v1: b.y + b.height });
+  }
+  spans.sort((a, b) => a[0] - b[0]);
+  const cols = [];
+  for (const [lo, hi] of spans) {
+    const c = cols[cols.length - 1];
+    if (c && lo < c[1] - 1) c[1] = Math.max(c[1], hi); else cols.push([lo, hi]);
+  }
+  const gaps = [];
+  for (let i = 0; i + 1 < cols.length; i++) gaps.push({ lo: cols[i][1], hi: cols[i + 1][0], req: [] });
+
+  // read Graphviz's routes
+  const edges = [];
+  for (const g of svg.querySelectorAll("g.edge")) {
+    const path = g.querySelector("path");
+    if (!path) continue;
+    const n = (path.getAttribute("d").match(/-?[0-9]*\.?[0-9]+(e-?[0-9]+)?/g) || []).map(Number);
+    const pts = [];
+    for (let i = 0; i + 1 < n.length; i += 2) pts.push(toUV(n[i], n[i + 1]));
+    if (pts.length < 2) continue;
+    const verts = [pts[0]];
+    for (let i = 3; i < pts.length; i += 3) verts.push(pts[i]);   // bezier joints
+    if (pts.length % 3 !== 1) verts.push(pts[pts.length - 1]);
+    const vs = verts.filter((p, i) => i === 0 || !(near(p.u, verts[i - 1].u) && near(p.v, verts[i - 1].v)));
+    const net = Math.round(vs[0].u) + "," + Math.round(vs[0].v);
+    edges.push({ g, path, vs, net, legs: [] });
+  }
+
+  // feedback wires (target before source along u): out to the right, round the parts in between
+  // on a lane of their own above or below them, and into the target from the left
+  let nBack = 0;
+  for (const e of edges) {
+    const a = e.vs[0], b = e.vs[e.vs.length - 1];
+    if (!(b.u < a.u - 1)) continue;
+    const k = nBack++;
+    const within = boxes.filter(x => x.u1 > b.u - 1 && x.u0 < a.u + 1);
+    const top = Math.min(a.v, b.v, ...within.map(x => x.v0)) - 12 - 7 * k;
+    const bot = Math.max(a.v, b.v, ...within.map(x => x.v1)) + 12 + 7 * k;
+    const lane = Math.abs(a.v - top) + Math.abs(b.v - top) <= Math.abs(a.v - bot) + Math.abs(b.v - bot)
+      ? top : bot;
+    const out = a.u + 8 + 5 * k, back = b.u - 8 - 5 * k;
+    e.vs = [a, { u: out, v: a.v }, { u: out, v: lane }, { u: back, v: lane }, { u: back, v: b.v }, b];
+    e.fixed = true;
+  }
+
+  // decide where each leg crosses over
+  for (const e of edges) {
+    if (e.fixed) { e.legs = e.vs.slice(1).map((b, i) => ({ a: e.vs[i], b, u: null })); continue; }
+    for (let i = 0; i + 1 < e.vs.length; i++) {
+      const a = e.vs[i], b = e.vs[i + 1];
+      const leg = { a, b, u: null };
+      e.legs.push(leg);
+      if (near(a.v, b.v)) continue;                       // already straight
+      const lo = Math.min(a.u, b.u), hi = Math.max(a.u, b.u);
+      const inside = gaps.filter(g => g.lo >= lo - 1 && g.hi <= hi + 1);
+      const gap = inside.length ? (b.u >= a.u ? inside[inside.length - 1] : inside[0]) : null;
+      if (gap) gap.req.push({ leg, net: e.net, v1: a.v, v2: b.v });
+      else leg.u = (a.u + b.u) / 2;
+    }
+  }
+  // one track per net in each gap, spread evenly
+  for (const g of gaps) {
+    const byNet = new Map();
+    for (const r of g.req) {
+      if (!byNet.has(r.net)) byNet.set(r.net, { legs: [], start: r.v1, lo: Infinity });
+      const t = byNet.get(r.net);
+      t.legs.push(r.leg);
+      t.lo = Math.min(t.lo, r.v1, r.v2);
+    }
+    const tracks = [...byNet.values()].sort((a, b) => a.start - b.start || a.lo - b.lo);
+    const margin = Math.min(8, (g.hi - g.lo) / 4);
+    const step = (g.hi - g.lo - 2 * margin) / (tracks.length + 1);
+    tracks.forEach((t, k) => { for (const leg of t.legs) leg.u = g.lo + margin + step * (k + 1); });
+  }
+
+  // build the new paths
+  const netSegs = new Map();
+  for (const e of edges) {
+    const P = [e.vs[0]];
+    for (const leg of e.legs) {
+      if (leg.u !== null) P.push({ u: leg.u, v: leg.a.v }, { u: leg.u, v: leg.b.v });
+      P.push(leg.b);
+    }
+    const Q = [];                                         // drop duplicate / collinear points
+    for (const p of P) {
+      if (Q.length && near(Q[Q.length - 1].u, p.u) && near(Q[Q.length - 1].v, p.v)) continue;
+      if (Q.length >= 2) {
+        const a = Q[Q.length - 2], b = Q[Q.length - 1];
+        if ((near(a.u, b.u) && near(b.u, p.u)) || (near(a.v, b.v) && near(b.v, p.v))) Q.pop();
+      }
+      Q.push(p);
+    }
+    const XY = Q.map(toXY);
+    e.path.setAttribute("d", "M" + XY.map(p => p[0].toFixed(2) + "," + p[1].toFixed(2)).join(" L"));
+    e.path.setAttribute("stroke-linejoin", "miter");
+    if (!netSegs.has(e.net)) netSegs.set(e.net, { segs: [], color: e.path.getAttribute("stroke"),
+                                                 width: +(e.path.getAttribute("stroke-width") || 1) });
+    const segs = netSegs.get(e.net).segs;
+    let best = null;
+    for (let i = 0; i + 1 < XY.length; i++) {
+      segs.push([XY[i], XY[i + 1]]);
+      const along = tb ? Math.abs(XY[i + 1][1] - XY[i][1]) : Math.abs(XY[i + 1][0] - XY[i][0]);
+      if (!best || along > best.len) best = { len: along, a: XY[i], b: XY[i + 1] };
+    }
+    // move the net label (xlabel) onto the longest straight run
+    for (const t of e.g.querySelectorAll("text")) {
+      if (!best) break;
+      const mx = (best.a[0] + best.b[0]) / 2, my = (best.a[1] + best.b[1]) / 2;
+      t.setAttribute("x", tb ? mx + 4 : mx);
+      t.setAttribute("y", tb ? my + 3 : my - 4);
+      t.setAttribute("text-anchor", tb ? "start" : "middle");
+    }
+  }
+
+  // junction dots where three or more wire directions of one net meet
+  const graph = svg.querySelector("g.graph") || svg;
+  for (const { segs, color, width } of netSegs.values()) {
+    const pts = new Map();
+    for (const [a, b] of segs) for (const p of [a, b]) pts.set(p[0].toFixed(1) + "," + p[1].toFixed(1), p);
+    for (const p of pts.values()) {
+      const dirs = new Set();
+      for (const [a, b] of segs) {
+        const horiz = near(a[1], b[1]);
+        const onLine = horiz ? near(p[1], a[1]) : near(p[0], a[0]);
+        if (!onLine) continue;
+        const k = horiz ? 0 : 1, lo = Math.min(a[k], b[k]), hi = Math.max(a[k], b[k]), c = p[k];
+        if (c < lo - 0.6 || c > hi + 0.6) continue;
+        if (c > lo + 0.6) dirs.add(horiz ? "W" : "N");
+        if (c < hi - 0.6) dirs.add(horiz ? "E" : "S");
+      }
+      if (dirs.size >= 3) {
+        const dot = document.createElementNS(NS, "circle");
+        dot.setAttribute("cx", p[0]); dot.setAttribute("cy", p[1]);
+        dot.setAttribute("r", Math.max(2.4, width * 1.3)); dot.setAttribute("fill", color || "#3F3F46");
+        graph.appendChild(dot);
+      }
+    }
+  }
+}
+
+// Replace the placeholder box of every gate (node id "hdlgate~TYPE~rows~pinWidth~name") with the
+// distinctive-shape symbol plus short leads from the wire ends to the body.
+function decorateGates(svg) {
+  const NS = "http://www.w3.org/2000/svg";
+  const STROKE = "#3F3F46";
+  for (const g of svg.querySelectorAll('g[id^="hdlgate~"]')) {
+    const [, type, rowsS, pwS] = g.id.split("~");
+    const rows = +rowsS, pw = +pwS;
+    const poly = g.querySelector("polygon");
+    if (!poly) continue;
+    const pts = poly.getAttribute("points").trim().split(/ +/).map(p => p.split(",").map(Number));
+    const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+    const x0 = Math.min(...xs), x1 = Math.max(...xs), y = Math.min(...ys), y1 = Math.max(...ys);
+    const h = y1 - y, ym = y + h / 2;
+    const inv = /^(NAND|NOR|XNOR|NOT)$/.test(type);
+    const r = 3.5;                                   // inversion bubble radius
+    const xe = inv ? x1 - 2 * r : x1;                // right end of the body
+    const base = type.replace(/^N(?=AND|OR)/, "").replace(/^XN/, "X");
+    let bx = x0;                                     // left edge of the body proper
+    if (base === "XOR") bx = x0 + 6;
+    const w = xe - bx, d = Math.min(w * 0.18, 8);
+    let body;
+    if (base === "AND") {
+      body = `M${bx},${y} H${bx + w * 0.42} A${w * 0.58},${h / 2} 0 0 1 ${bx + w * 0.42},${y1} H${bx} Z`;
+    } else if (base === "OR" || base === "XOR") {
+      body = `M${bx},${y} Q${bx + w * 0.62},${y} ${xe},${ym} Q${bx + w * 0.62},${y1} ${bx},${y1} ` +
+             `Q${bx + 2 * d},${ym} ${bx},${y} Z`;
+    } else {                                         // NOT / BUF: triangle
+      body = `M${bx},${y} L${xe},${ym} L${bx},${y1} Z`;
+    }
+    const parent = poly.parentNode;
+    const add = (tag, attrs) => {
+      const el = document.createElementNS(NS, tag);
+      for (const k in attrs) el.setAttribute(k, attrs[k]);
+      parent.appendChild(el);
+      return el;
+    };
+    // leads: from each wire end to the body outline
+    const curved = base === "OR" || base === "XOR";
+    for (let i = 0; i < rows; i++) {
+      const t = (i + 0.5) / rows, yi = y + h * t;
+      const edge = curved ? x0 + 4 * d * t * (1 - t) : x0;
+      add("line", { x1: x0 - pw, y1: yi, x2: edge + 0.5, y2: yi, stroke: STROKE, "stroke-width": 1 });
+    }
+    add("line", { x1: x1, y1: ym, x2: x1 + pw, y2: ym, stroke: STROKE, "stroke-width": 1 });
+    add("path", { d: body, fill: poly.getAttribute("fill") || "#FFF4E0", stroke: STROKE,
+                  "stroke-width": 1.4, "stroke-linejoin": "round" });
+    if (base === "XOR") {
+      add("path", { d: `M${x0},${y} Q${x0 + 2 * d},${ym} ${x0},${y1}`, fill: "none", stroke: STROKE,
+                    "stroke-width": 1.4 });
+    }
+    if (inv) add("circle", { cx: x1 - r, cy: ym, r: r, fill: "#fff", stroke: STROKE, "stroke-width": 1.4 });
+    poly.remove();
+  }
+}
+
 function apply() {
   svg.setAttribute("viewBox", `${vb.x} ${vb.y} ${vb.w} ${vb.h}`);
   document.getElementById("pct").textContent = Math.round(100 * vb0.w / vb.w) + "%";
@@ -100,8 +318,15 @@ if (svg) {
 </script></body></html>"""
 
 
-def zoomable_graphviz(dot: str, height: int = 460) -> None:
-    """Show a Graphviz DOT graph with mouse-wheel zoom, drag-to-pan and fit."""
+def zoomable_graphviz(dot: str, height: int = 460, orthogonal: bool = False,
+                      rankdir: str = "LR") -> None:
+    """Show a Graphviz DOT graph with mouse-wheel zoom, drag-to-pan and fit.
+
+    orthogonal=True redraws the edges with right-angle segments only; lay the graph out with
+    splines=polyline for the best guide route.
+    """
     data = json.dumps(dot).replace("</", "<\\/")  # keep "</TD>" etc. from closing the <script>
-    html = _HTML.replace("__GVJS__", GRAPHVIZ_JS).replace("__DOT__", data)
+    html = (_HTML.replace("__GVJS__", GRAPHVIZ_JS).replace("__DOT__", data)
+            .replace("__ORTHO__", "true" if orthogonal else "false")
+            .replace("__TB__", "true" if rankdir == "TB" else "false"))
     components.html(html, height=height + 2)

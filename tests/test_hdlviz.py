@@ -381,3 +381,11 @@ def test_every_example_has_a_note():
     from hdlviz.examples import VERILOG_NOTES, VHDL_NOTES
     assert set(VERILOG_NOTES) == set(VERILOG) and set(VHDL_NOTES) == set(VHDL)
     assert all(len(n) > 80 for n in [*VERILOG_NOTES.values(), *VHDL_NOTES.values()])
+
+
+def test_ansi_gate_placeholders():
+    m = parse_hdl(VERILOG["Full adder (gates)"])[0]
+    ansi = to_dot(m, gate_style="ansi")
+    assert ansi.count('id="hdlgate~') == 5 and 'id="hdlgate~XOR~2~12~g1"' in ansi
+    assert "hdlgate" not in to_dot(m)                            # default: rectangular IEC
+    assert "hdlgate" not in to_dot(m, gate_style="ansi", rankdir="TB")  # shapes need LR

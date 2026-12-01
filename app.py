@@ -34,7 +34,8 @@ EXAMPLES = {f"Verilog · {k}": v for k, v in VERILOG.items()}
 EXAMPLES.update({f"VHDL · {k}": v for k, v in VHDL.items()})
 NOTES = {f"Verilog · {k}": v for k, v in VERILOG_NOTES.items()}
 NOTES.update({f"VHDL · {k}": v for k, v in VHDL_NOTES.items()})
-SPLINES = {"Curved": "spline", "Polyline": "polyline"}
+SPLINES = {"Right angles (90°)": "ortho", "Curved": "spline", "Polyline": "polyline"}
+GATE_STYLES = {"Distinctive (ANSI/IEEE)": "ansi", "Rectangular (IEC)": "iec"}
 
 # ---------------------------------------------------------------- session state
 ss = st.session_state
@@ -434,10 +435,14 @@ with tab_view:
                 splines = SPLINES[st.radio("Wire style", list(SPLINES), key="v_spl", index=0)]
                 show_names = st.checkbox("Show net names", True, key="v_names")
                 show_widths = st.checkbox("Show bus widths", True, key="v_widths")
+                gate_style = GATE_STYLES[st.radio(
+                    "Gate symbols", list(GATE_STYLES), key="v_gates",
+                    help="Distinctive shapes need the left → right direction.")]
                 v_height = st.slider("Viewer height (px)", 300, 1200, 460, 20, key="v_height")
-            dot = to_dot(m, rankdir=rankdir, splines=splines, show_names=show_names,
-                         show_widths=show_widths)
-            zoomable_graphviz(dot, height=v_height)
+            ortho = splines == "ortho"  # laid out as polylines, then squared off in the browser
+            dot = to_dot(m, rankdir=rankdir, splines="polyline" if ortho else splines,
+                         show_names=show_names, show_widths=show_widths, gate_style=gate_style)
+            zoomable_graphviz(dot, height=v_height, orthogonal=ortho, rankdir=rankdir)
             n_cells = sum(1 for c in m.cells if c.type not in ("BUF", "CONST"))
             n_ff = sum(int(m.width(next(iter(c.outputs.values())))) for c in m.cells if c.type == "DFF")
             k1, k2, k3, k4 = st.columns(4)
@@ -476,9 +481,11 @@ with tab_view:
                      "params": ", ".join(f"{k}={v}" for k, v in c.params.items()
                                          if k not in ("pin_order",))} for c in m.cells]
             st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-        with td:
-            st.code(dot, language="dot")
-            st.download_button("⬇️ Download .dot", dot, file_name=f"{m.name}.dot")
+        with td:  # plain DOT (rectangular gates) that renders with any Graphviz
+            plain = to_dot(m, rankdir=rankdir, splines="spline" if ortho else splines,
+                           show_names=show_names, show_widths=show_widths)
+            st.code(plain, language="dot")
+            st.download_button("⬇️ Download .dot", plain, file_name=f"{m.name}.dot")
 
 # ------------------------------------------------------------------ schematic -> HDL
 with tab_draw:
@@ -629,7 +636,10 @@ with tab_draw:
             st.code(h_code, language="vhdl")
             st.download_button("⬇️ Download .vhd", h_code, file_name=f"{mod.name}.vhd", key="dl_eh")
         with gp:
-            st.graphviz_chart(to_dot(mod, splines="spline"), width="stretch")
+            ed_ortho = SPLINES.get(ss.get("v_spl"), "ortho") == "ortho"
+            zoomable_graphviz(to_dot(mod, splines="polyline" if ed_ortho else "spline",
+                                     gate_style=GATE_STYLES.get(ss.get("v_gates"), "ansi")),
+                              height=420, orthogonal=ed_ortho)
 
 # ------------------------------------------------------------------ help
 with tab_help:
@@ -661,7 +671,15 @@ with tab_help:
 
 ### Schematic viewer
 Mouse wheel zooms around the pointer, dragging pans, double-click (or *Fit*) shows the whole
-circuit. The viewer height can be changed under *View options*.
+circuit. Under *View options* you can change the viewer height and choose the gate symbols:
+**distinctive** (ANSI/IEEE shapes: D-shaped AND, curved OR, XOR with a double back line, triangle
+for NOT/buffer, a bubble ○ for inverted outputs) or **rectangular** (IEC boxes with `&`, `≥1`, `=1`).
+Distinctive shapes are used in the left → right layout.
+
+Wires are drawn with **right angles only** by default (*Wire style*): vertical runs sit in the
+space between columns of parts, branches of one net share a line, a dot ● marks each junction,
+and feedback wires (e.g. a register's next-state logic) go around the parts on their own lane.
+*Curved* and *Polyline* are available as alternatives.
 
 ### Schematic legend
 | Symbol | Meaning |
