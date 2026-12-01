@@ -1,0 +1,249 @@
+"""Tests: parsing, code generation, round-trip equivalence (via a tiny netlist simulator)."""
+import random
+
+import pytest
+
+from hdlviz import HDLError, detect_language, parse_hdl
+from hdlviz.codegen import to_verilog, to_vhdl
+from hdlviz.editor import from_module, to_module
+from hdlviz.examples import VERILOG, VHDL
+from hdlviz.ir import Module
+from hdlviz.render import to_dot
+
+ALL = [("Verilog", k, v) for k, v in VERILOG.items()] + [("VHDL", k, v) for k, v in VHDL.items()]
+
+
+# ------------------------------------------------------------------ simulator
+def _mask(w):
+    return (1 << w) - 1
+
+
+def _eval_cell(m: Module, c, val):
+    t = c.type
+    W = m.width(next(iter(c.outputs.values())))
+    g = lambda p: val.get(c.inputs[p], 0)  # noqa: E731
+    ordered = [c.inputs[k] for k in sorted(c.inputs, key=lambda k: int(k[1:]) if k[1:].isdigit() else 0)]
+    if t in ("AND", "OR", "XOR", "NAND", "NOR", "XNOR"):
+        r = {"AND": _mask(W), "NAND": _mask(W)}.get(t, 0)
+        for n in ordered:
+            v = val.get(n, 0)
+            r = r & v if t in ("AND", "NAND") else (r | v if t in ("OR", "NOR") else r ^ v)
+        return (~r if t in ("NAND", "NOR", "XNOR") else r) & _mask(W)
+    if t == "NOT":
+        return ~g("A") & _mask(W)
+    if t == "BUF":
+        return g("A") & _mask(W)
+    if t == "RAND":
+        return int(g("A") == _mask(m.width(c.inputs["A"])))
+    if t == "ROR":
+        return int(g("A") != 0)
+    if t == "RXOR":
+        return bin(g("A")).count("1") & 1
+    a = g("A") if "A" in c.inputs else 0
+    b = g("B") if "B" in c.inputs else 0
+    ops = {"ADD": a + b, "SUB": a - b, "MUL": a * b, "DIV": a // b if b else 0,
+           "MOD": a % b if b else 0, "SHL": a << b if b < 64 else 0, "SHR": a >> b,
+           "EQ": int(a == b), "NE": int(a != b), "LT": int(a < b), "LE": int(a <= b),
+           "GT": int(a > b), "GE": int(a >= b)}
+    if t in ops:
+        return ops[t] & _mask(W)
+    if t == "MUX":
+        return (b if g("S") & 1 else a) & _mask(W)
+    if t == "CONST":
+        return c.params["value"] & _mask(W)
+    if t == "CONCAT":
+        r = 0
+        for n in ordered:
+            r = (r << m.width(n)) | (val.get(n, 0) & _mask(m.width(n)))
+        return r & _mask(W)
+    if t == "SLICE":
+        lo, hi = min(c.params["msb"], c.params["lsb"]), max(c.params["msb"], c.params["lsb"])
+        return (a >> lo) & _mask(hi - lo + 1)
+    if t == "INDEX":
+        return (a >> g("I")) & 1
+    raise AssertionError(t)
+
+
+def simulate(m: Module, vectors):
+    regs = {next(iter(c.outputs.values())): 0 for c in m.cells if c.type == "DFF"}
+    trace = []
+    for vec in vectors:
+        val = dict(vec)
+        val.update(regs)
+        for _ in range(len(m.cells) + 2):
+            for c in m.cells:
+                if c.type in ("DFF", "INST"):
+                    continue
+                val[next(iter(c.outputs.values()))] = _eval_cell(m, c, val)
+        trace.append({p.name: val.get(p.name, 0) for p in m.ports if p.direction == "output"})
+        nxt = {}
+        for c in m.cells:
+            if c.type != "DFF":
+                continue
+            q = next(iter(c.outputs.values()))
+            v = regs[q]
+            p = c.params
+            if "RST" in c.inputs and (val.get(c.inputs["RST"], 0) & 1) == int(p.get("rst_active", 1)):
+                v = p.get("rst_value", 0)
+            elif "EN" not in c.inputs or val.get(c.inputs["EN"], 0) & 1:
+                v = val.get(c.inputs["D"], 0)
+            nxt[q] = v & _mask(m.width(q))
+        regs.update(nxt)
+    return trace
+
+
+def random_vectors(m: Module, n=60, seed=1):
+    rnd = random.Random(seed)
+    ins = [p for p in m.ports if p.direction == "input"]
+    vecs = []
+    for i in range(n):
+        v = {p.name: rnd.getrandbits(p.width) for p in ins}
+        for p in ins:  # keep resets mostly inactive so state is exercised
+            if "rst" in p.name.lower():
+                v[p.name] = (1 if i < 2 else (0 if rnd.random() < 0.9 else 1)) ^ ("_n" in p.name)
+        vecs.append(v)
+    return vecs
+
+
+def flat(mods):
+    return [m for m in mods if not any(c.type == "INST" for c in m.cells)]
+
+
+# ------------------------------------------------------------------ tests
+@pytest.mark.parametrize("lang,name,src", ALL, ids=[f"{a}:{b}" for a, b, _ in ALL])
+def test_examples_parse_without_warnings(lang, name, src):
+    assert detect_language(src) == lang
+    mods = parse_hdl(src)
+    assert mods
+    for m in mods:
+        assert not m.warnings, m.warnings
+        assert "<FONT POINT-SIZE=\"9\" COLOR=\"#52525B\"></FONT>" not in to_dot(m)
+
+
+@pytest.mark.parametrize("lang,name,src", ALL, ids=[f"{a}:{b}" for a, b, _ in ALL])
+@pytest.mark.parametrize("target", ["Verilog", "VHDL"])
+def test_translation_is_equivalent(lang, name, src, target):
+    mods = parse_hdl(src)
+    gen = to_verilog(mods) if target == "Verilog" else to_vhdl(mods)
+    back = {m.name.lower(): m for m in parse_hdl(gen, target)}
+    for m in flat(mods):
+        m2 = back[m.name.lower()]
+        vecs = random_vectors(m)
+        if target == "VHDL":  # VHDL is case-insensitive: names come back lowercase
+            vecs = [{k.lower(): v for k, v in vec.items()} for vec in vecs]
+        t1 = simulate(m, random_vectors(m))
+        t2 = simulate(m2, vecs)
+        t1 = [{k.lower(): v for k, v in x.items()} for x in t1]
+        assert t1 == t2, f"{name} -> {target}\n{gen}"
+
+
+@pytest.mark.parametrize("lang,name,src", ALL, ids=[f"{a}:{b}" for a, b, _ in ALL])
+def test_editor_roundtrip_is_equivalent(lang, name, src):
+    for m in flat(parse_hdl(src)):
+        comps, wires, _ = from_module(m)
+        m2 = to_module(m.name, comps, wires)
+        assert not m2.warnings, m2.warnings
+        assert simulate(m, random_vectors(m)) == simulate(m2, random_vectors(m))
+
+
+def test_counter_register_inference():
+    m = parse_hdl(VERILOG["4-bit counter (async reset, enable)"])[0]
+    dff = [c for c in m.cells if c.type == "DFF"]
+    assert len(dff) == 1
+    assert dff[0].params == {"edge": "pos", "reset": "async", "rst_active": 0, "rst_value": 0}
+    assert set(dff[0].inputs) == {"D", "CLK", "EN", "RST"}
+    v = to_verilog(m)
+    assert "always @(posedge clk or negedge rst_n)" in v
+    h = to_vhdl(m)
+    assert "if rst_n = '0' then" in h and "elsif rising_edge(clk) then" in h
+
+
+def test_drawn_schematic_to_hdl():
+    comps = {
+        "a": {"kind": "IN", "name": "a", "width": 4},
+        "b": {"kind": "IN", "name": "b", "width": 4},
+        "s": {"kind": "IN", "name": "sel"},
+        "add": {"kind": "ADD", "name": "add1"},
+        "mux": {"kind": "MUX", "name": "m1"},
+        "y": {"kind": "OUT", "name": "y", "width": 4},
+    }
+    wires = [("a", "out", "add", "A"), ("b", "out", "add", "B"),
+             ("s", "out", "mux", "S"), ("a", "out", "mux", "A"), ("add", "Y", "mux", "B"),
+             ("mux", "Y", "y", "in")]
+    m = to_module("demo", comps, wires)
+    assert not m.warnings
+    v = to_verilog(m)
+    assert "assign y = sel ? (a + b) : a;" in v
+    h = to_vhdl(m)
+    assert "y <= std_logic_vector(unsigned(a) + unsigned(b)) when sel = '1' else a;" in h
+    # generated code parses back to an equivalent circuit
+    for gen, lang in ((v, "Verilog"), (h, "VHDL")):
+        m2 = parse_hdl(gen, lang)[0]
+        vecs = random_vectors(m)
+        assert simulate(m, vecs) == simulate(m2, vecs)
+
+
+def test_unconnected_pin_warning():
+    comps = {"a": {"kind": "IN", "name": "a"}, "g": {"kind": "AND", "name": "g1", "n_inputs": 2},
+             "y": {"kind": "OUT", "name": "y"}}
+    m = to_module("t", comps, [("a", "out", "g", "A0"), ("g", "Y", "y", "in")])
+    assert any("unconnected" in w for w in m.warnings)
+
+
+def test_syntax_error_reports_line():
+    with pytest.raises(HDLError, match="line"):
+        parse_hdl("module m(input a, output y);\n assign y = a &;\nendmodule")
+
+
+def test_verilog_features():
+    src = """
+    `define W 8
+    module f #(parameter N = 2) (input [`W-1:0] a, input [1:0] s, input clk,
+                                 output [`W-1:0] y, output [3:0] z, output p);
+      wire [`W-1:0] t = {a[3:0], a[7:4]};
+      assign y = s[0] ? ~t : {2{a[3:0]}};
+      assign z[3:2] = a[1:0];
+      assign z[1:0] = 2'b10;
+      assign p = ^a;
+    endmodule"""
+    m = parse_hdl(src)[0]
+    assert not m.warnings
+    tr = simulate(m, [{"a": 0x5A, "s": 1, "clk": 0}, {"a": 0x5A, "s": 0, "clk": 0}])
+    assert tr[0] == {"y": (~0xA5) & 0xFF, "z": 0b1010, "p": 0}
+    assert tr[1]["y"] == 0xAA
+
+
+def test_vhdl_features():
+    src = """
+    library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+    entity f is port (a, b : in std_logic_vector(3 downto 0); c : in std_logic;
+                      y : out std_logic_vector(7 downto 0); z : out std_logic); end f;
+    architecture rtl of f is
+      signal t : std_logic_vector(3 downto 0);
+    begin
+      t <= a when c = '1' else b;
+      y <= t & (a xor b);
+      z <= '1' when unsigned(a) > unsigned(b) else '0';
+    end rtl;"""
+    m = parse_hdl(src)[0]
+    assert not m.warnings
+    tr = simulate(m, [{"a": 9, "b": 3, "c": 1}, {"a": 2, "b": 3, "c": 0}])
+    assert tr[0] == {"y": (9 << 4) | (9 ^ 3), "z": 1}
+    assert tr[1] == {"y": (3 << 4) | (2 ^ 3), "z": 0}
+
+
+def test_drawn_counter_infers_bus_width():
+    comps = {
+        "clk": {"kind": "IN", "name": "clk"},
+        "one": {"kind": "CONST", "name": "k1", "value": 1, "width": 1},
+        "add": {"kind": "ADD", "name": "add1"},
+        "r": {"kind": "DFF", "name": "cnt"},
+        "q": {"kind": "OUT", "name": "q", "width": 4},
+    }
+    wires = [("r", "Q", "add", "A"), ("one", "Y", "add", "B"), ("add", "Y", "r", "D"),
+             ("clk", "out", "r", "CLK"), ("r", "Q", "q", "in")]
+    m = to_module("cnt", comps, wires)
+    assert m.width("_cnt") == 4
+    tr = simulate(m, [{"clk": 0}] * 20)
+    assert [t["q"] for t in tr[:18]] == [i % 16 for i in range(18)]
+    assert "reg [3:0] cnt;" in to_verilog(m)

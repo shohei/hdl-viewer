@@ -1,0 +1,544 @@
+"""HDL Schematic Studio — view Verilog/VHDL as schematics and draw schematics to get HDL."""
+from __future__ import annotations
+
+import pandas as pd
+import streamlit as st
+from streamlit_flow import streamlit_flow
+from streamlit_flow.elements import StreamlitFlowEdge, StreamlitFlowNode
+from streamlit_flow.state import StreamlitFlowState
+
+from hdlviz import HDLError, detect_language, parse_hdl
+from hdlviz.codegen import to_verilog, to_vhdl
+from hdlviz.editor import (KIND_LABEL, PALETTE, PIN_HINT, default_name, from_module, in_pins,
+                           node_markdown, out_pins, pin_matters, to_module)
+from hdlviz.examples import VERILOG, VHDL
+from hdlviz.render import to_dot
+
+st.set_page_config(page_title="HDL Schematic Studio", page_icon="🔌", layout="wide")
+
+st.markdown("""
+<style>
+div.block-container {padding-top: 2.2rem;}
+.small-note {color: #71717A; font-size: 0.85rem;}
+</style>
+""", unsafe_allow_html=True)
+
+EXAMPLES = {f"Verilog · {k}": v for k, v in VERILOG.items()}
+EXAMPLES.update({f"VHDL · {k}": v for k, v in VHDL.items()})
+SPLINES = {"Curved": "spline", "Polyline": "polyline"}
+
+# ---------------------------------------------------------------- session state
+ss = st.session_state
+ss.setdefault("code", VERILOG["Full adder (gates)"])
+ss.setdefault("example", "Verilog · Full adder (gates)")
+ss.setdefault("comps", {})
+ss.setdefault("pins", {})
+ss.setdefault("nid", 0)
+ss.setdefault("flow_key", 0)
+ss.setdefault("ed_module", "my_circuit")
+ss.setdefault("ed_params", {})
+ss.setdefault("sel", None)
+if "flow" not in ss:
+    ss.flow = StreamlitFlowState([], [])
+
+
+def load_example():
+    ss.code = EXAMPLES[ss.example]
+
+
+def load_upload():
+    f = ss.get("upload")
+    if f is not None:
+        ss.code = f.getvalue().decode("utf-8", errors="replace")
+
+
+def lang_of(name: str) -> str:
+    return "VHDL" if name.lower().endswith((".vhd", ".vhdl")) else "Verilog"
+
+
+# ---------------------------------------------------------------- canvas helpers
+NODE_COLORS = {
+    "IN": ("#DBEAFE", "#1E40AF"), "OUT": ("#DCFCE7", "#166534"), "DFF": ("#E7F5E1", "#3F6212"),
+    "INST": ("#EEE8FA", "#5B21B6"), "CONST": ("#F5F3FF", "#7C3AED"), "MUX": ("#FDECEF", "#9F1239"),
+}
+
+
+def make_node(nid: str, comp: dict, pos) -> StreamlitFlowNode:
+    k = comp["kind"]
+    bg, fg = NODE_COLORS.get(k, ("#FFF4E0", "#9A3412"))
+    if k in ("ADD", "SUB", "MUL", "SHL", "SHR"):
+        bg, fg = "#E3F0FF", "#1D4ED8"
+    elif k in ("EQ", "NE", "LT", "LE", "GT", "GE"):
+        bg, fg = "#E8F6F3", "#0F766E"
+    ntype = "input" if not in_pins(comp) else ("output" if not out_pins(comp) else "default")
+    style = {"background": bg, "border": f"1.5px solid {fg}", "borderRadius": "8px",
+             "padding": "4px 6px", "fontSize": "12px", "width": "130px", "height": "auto",
+             "color": "#18181B"}
+    return StreamlitFlowNode(nid, (float(pos[0]), float(pos[1])), {"content": node_markdown(comp)},
+                             node_type=ntype, source_position="right", target_position="left",
+                             draggable=True, selectable=True, connectable=True, deletable=True,
+                             style=style)
+
+
+def edge_label(eid: str, src: str, dst: str) -> str:
+    sp, dp = ss.pins.get(eid, (None, None))
+    sc, dc = ss.comps.get(src), ss.comps.get(dst)
+    if not sc or not dc:
+        return ""
+    parts = []
+    if len(out_pins(sc)) > 1 and sp:
+        parts.append(sp)
+    if pin_matters(dc) and dp:
+        parts.append("→ " + PIN_HINT.get((dc["kind"], dp), dp).split(" ")[0]
+                     if dc["kind"] != "MUX" else "→ " + {"S": "sel", "A": "0", "B": "1"}.get(dp, dp))
+    if dp is None:
+        parts.append("⚠ no free pin")
+    return " ".join(parts)
+
+
+def make_edge(eid: str, src: str, dst: str) -> StreamlitFlowEdge:
+    label = edge_label(eid, src, dst)
+    return StreamlitFlowEdge(eid, src, dst, edge_type="smoothstep", deletable=True,
+                             marker_end={"type": "arrowclosed"}, label=label,
+                             label_show_bg=bool(label),
+                             label_style={"fontSize": "10px", "fill": "#3F3F46"},
+                             label_bg_style={"fill": "#FFFFFF"},
+                             style={"strokeWidth": 1.6})
+
+
+def push_state(nodes=None, edges=None):
+    """Send a fresh state (new timestamp) to the canvas."""
+    nodes = nodes if nodes is not None else ss.flow.nodes
+    edges = edges if edges is not None else ss.flow.edges
+    nodes = [make_node(n.id, ss.comps[n.id], (n.position["x"], n.position["y"]))
+             for n in nodes if n.id in ss.comps]
+    edges = [make_edge(e.id, e.source, e.target) for e in edges
+             if e.source in ss.comps and e.target in ss.comps]
+    ss.flow = StreamlitFlowState(nodes, edges)
+
+
+def new_id() -> str:
+    ss.nid += 1
+    return f"n{ss.nid}"
+
+
+def free_pin(dst: str, exclude_edge: str | None = None):
+    used = {dp for eid, (sp, dp) in ss.pins.items()
+            if eid != exclude_edge and any(e.id == eid and e.target == dst for e in ss.flow.edges)}
+    for p in in_pins(ss.comps[dst]):
+        if p not in used:
+            return p
+    return None
+
+
+def sync_from_canvas(new: StreamlitFlowState) -> bool:
+    """Reconcile the canvas state with our components/pin maps. Returns True if a push is needed."""
+    changed = False
+    ids = {n.id for n in new.nodes}
+    for nid in list(ss.comps):
+        if nid not in ids:
+            del ss.comps[nid]
+            changed = True
+    ss.flow = new
+    valid_edges = []
+    for e in new.edges:
+        if e.source not in ss.comps or e.target not in ss.comps:
+            changed = True
+            continue
+        valid_edges.append(e)
+        if e.id not in ss.pins:  # only brand-new wires get an automatic pin
+            sp = (out_pins(ss.comps[e.source]) or [None])[0]
+            dp = free_pin(e.target, exclude_edge=e.id)
+            ss.pins[e.id] = (sp, dp)
+            changed = True
+        if (e.label or "") != edge_label(e.id, e.source, e.target):
+            changed = True
+    for eid in list(ss.pins):
+        if eid not in {e.id for e in valid_edges}:
+            del ss.pins[eid]
+    if changed:
+        # safety net: never let canvas <-> server syncing ping-pong forever
+        ss.push_streak = ss.get("push_streak", 0) + 1
+        if ss.push_streak > 3:
+            return False
+        push_state(new.nodes, valid_edges)
+    else:
+        ss.push_streak = 0
+    return changed
+
+
+def wires() -> list[tuple]:
+    out = []
+    for e in ss.flow.edges:
+        sp, dp = ss.pins.get(e.id, (None, None))
+        out.append((e.source, sp, e.target, dp))
+    return out
+
+
+def load_into_editor(m):
+    comps, wl, pos = from_module(m)
+    ss.comps = {}
+    ss.pins = {}
+    ss.nid = 0
+    remap = {}
+    for old, comp in comps.items():
+        nid = new_id()
+        remap[old] = nid
+        ss.comps[nid] = comp
+    nodes = [make_node(remap[o], comps[o], pos[o]) for o in comps]
+    edges = []
+    for i, (s, sp, d, dp) in enumerate(wl):
+        eid = f"e{i}_{remap[s]}_{remap[d]}"
+        ss.pins[eid] = (sp, dp)
+        edges.append(make_edge(eid, remap[s], remap[d]))
+    ss.flow = StreamlitFlowState(nodes, edges)
+    ss.ed_module = m.name
+    ss.ed_params = dict(m.params)
+    ss.flow_key += 1
+    ss.sel = None
+
+
+def load_sample():
+    load_into_editor(parse_hdl("module half_adder(input a, input b, output sum, output carry);"
+                               "assign sum = a ^ b; assign carry = a & b; endmodule")[0])
+
+
+def clear_canvas():
+    ss.comps, ss.pins, ss.nid, ss.sel, ss.ed_params = {}, {}, 0, None, {}
+    ss.flow = StreamlitFlowState([], [])
+    ss.flow_key += 1
+    ss.ed_module = "my_circuit"
+
+
+# ---------------------------------------------------------------- component form
+def comp_form(kind: str, cur: dict, key: str) -> dict:
+    """Option widgets for a component kind; returns the option dict."""
+    o: dict = {}
+    if kind in ("IN", "OUT", "CONST"):
+        o["width"] = st.number_input("Bit width", 1, 256, int(cur.get("width", 1)), key=f"{key}_w")
+    if kind == "CONST":
+        o["value"] = st.number_input("Value (decimal)", 0, 2**63 - 1, int(cur.get("value", 0)),
+                                     key=f"{key}_v")
+    if kind in ("AND", "OR", "XOR", "NAND", "NOR", "XNOR", "CONCAT"):
+        o["n_inputs"] = st.number_input("Number of inputs", 2, 16, int(cur.get("n_inputs", 2)),
+                                        key=f"{key}_n")
+    if kind == "SLICE":
+        c1, c2 = st.columns(2)
+        o["msb"] = c1.number_input("MSB", 0, 255, int(cur.get("msb", 0)), key=f"{key}_msb")
+        o["lsb"] = c2.number_input("LSB", 0, 255, int(cur.get("lsb", 0)), key=f"{key}_lsb")
+    if kind == "DFF":
+        o["edge"] = "pos" if st.radio("Clock edge", ["rising", "falling"], horizontal=True,
+                                      index=0 if cur.get("edge", "pos") == "pos" else 1,
+                                      key=f"{key}_edge") == "rising" else "neg"
+        o["enable"] = st.checkbox("Clock enable (EN)", bool(cur.get("enable", False)), key=f"{key}_en")
+        resets = ["none", "async", "sync"]
+        o["reset"] = st.selectbox("Reset", resets, resets.index(cur.get("reset", "none")),
+                                  key=f"{key}_rst")
+        if o["reset"] != "none":
+            c1, c2 = st.columns(2)
+            o["rst_active"] = 1 if c1.selectbox("Active", ["high", "low"],
+                                                0 if int(cur.get("rst_active", 1)) else 1,
+                                                key=f"{key}_ra") == "high" else 0
+            o["rst_value"] = c2.number_input("Reset value", 0, 2**63 - 1, int(cur.get("rst_value", 0)),
+                                             key=f"{key}_rv")
+    if kind == "INST":
+        o["module"] = st.text_input("Module / entity name", cur.get("module", "sub"), key=f"{key}_mod")
+        o["inputs"] = st.text_input("Input pins (comma separated)", cur.get("inputs", "a, b"),
+                                    key=f"{key}_ins")
+        o["outputs"] = st.text_input("Output pins (comma separated)", cur.get("outputs", "y"),
+                                     key=f"{key}_outs")
+        o["parameters"] = st.text_input("Parameters (e.g. WIDTH=8)", cur.get("parameters", ""),
+                                        key=f"{key}_par")
+    if kind not in ("IN", "OUT", "CONST", "INST"):
+        o["out_width"] = st.number_input("Output width (0 = auto)", 0, 256,
+                                         int(cur.get("out_width", 0) or 0), key=f"{key}_ow",
+                                         help="Leave 0 to infer the width from the inputs.")
+    if kind not in ("IN", "OUT", "CONST"):
+        o["net"] = st.text_input("Output wire name (optional)", cur.get("net", ""), key=f"{key}_net",
+                                 help="Give the output signal a name so it appears as a "
+                                      "named wire/signal in the generated code.").strip()
+    return o
+
+
+# ================================================================== layout
+st.title("🔌 HDL Schematic Studio")
+st.caption("Visualize **Verilog** or **VHDL** as a gate-level schematic — or draw a schematic "
+           "and get Verilog and VHDL back.")
+
+tab_view, tab_draw, tab_help = st.tabs(["📄 HDL → Schematic", "✏️ Schematic → HDL", "❓ Help"])
+
+# ------------------------------------------------------------------ HDL -> schematic
+with tab_view:
+    left, right = st.columns([0.42, 0.58], gap="large")
+    with left:
+        c1, c2 = st.columns([0.55, 0.45])
+        c1.selectbox("Example", list(EXAMPLES), key="example", on_change=load_example)
+        lang_choice = c2.selectbox("Language", ["Auto-detect", "Verilog", "VHDL"], key="lang")
+        st.file_uploader("…or upload a file", type=["v", "sv", "vh", "vhd", "vhdl"],
+                         key="upload", on_change=load_upload)
+        code = st.text_area("HDL source", key="code", height=430,
+                            help="Edit the code — the schematic updates when you click outside "
+                                 "the editor or press Ctrl/Cmd+Enter.")
+    language = detect_language(code) if lang_choice == "Auto-detect" else lang_choice
+    modules = []
+    error = None
+    try:
+        modules = parse_hdl(code, language)
+    except HDLError as exc:
+        error = str(exc)
+    except Exception as exc:  # parser robustness: never crash the UI
+        error = f"Internal parser error: {exc!r}"
+
+    with right:
+        if error:
+            st.error(f"**Could not parse the {language} source.**\n\n{error}")
+        elif modules:
+            names = [m.name for m in modules]
+            top = st.selectbox(f"Module to display  ·  detected language: **{language}**", names,
+                               index=len(names) - 1, key="view_module")
+            m = next(x for x in modules if x.name == top)
+            with st.popover("⚙️ View options"):
+                rankdir = "LR" if st.radio("Direction", ["Left → right", "Top → bottom"],
+                                           key="v_dir") == "Left → right" else "TB"
+                splines = SPLINES[st.radio("Wire style", list(SPLINES), key="v_spl", index=0)]
+                show_names = st.checkbox("Show net names", True, key="v_names")
+                show_widths = st.checkbox("Show bus widths", True, key="v_widths")
+            dot = to_dot(m, rankdir=rankdir, splines=splines, show_names=show_names,
+                         show_widths=show_widths)
+            st.graphviz_chart(dot, width="stretch")
+            n_cells = sum(1 for c in m.cells if c.type not in ("BUF", "CONST"))
+            n_ff = sum(int(m.width(next(iter(c.outputs.values())))) for c in m.cells if c.type == "DFF")
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Ports", len(m.ports))
+            k2.metric("Cells", n_cells)
+            k3.metric("Flip-flop bits", n_ff)
+            k4.metric("Instances", sum(1 for c in m.cells if c.type == "INST"))
+            for w in m.warnings:
+                st.warning(w, icon="⚠️")
+            if st.button("✏️ Open this module in the schematic editor", type="primary",
+                         on_click=load_into_editor, args=(m,)):
+                st.success("Loaded into the **Schematic → HDL** tab.")
+
+    if modules and not error:
+        st.divider()
+        st.subheader("Translated code")
+        st.markdown('<span class="small-note">Generated from the parsed netlist. Useful for '
+                    'Verilog ⇄ VHDL translation.</span>', unsafe_allow_html=True)
+        tv, th, tn, td = st.tabs(["Verilog", "VHDL", "Netlist", "Graphviz DOT"])
+        with tv:
+            v_code = to_verilog(modules)
+            st.code(v_code, language="verilog")
+            st.download_button("⬇️ Download .v", v_code, file_name=f"{modules[-1].name}.v")
+        with th:
+            h_code = to_vhdl(modules)
+            st.code(h_code, language="vhdl")
+            st.download_button("⬇️ Download .vhd", h_code, file_name=f"{modules[-1].name}.vhd")
+        with tn:
+            m = next(x for x in modules if x.name == ss.get("view_module", modules[-1].name))
+            rows = [{"cell": c.name, "type": c.type,
+                     "inputs": ", ".join(f"{k}={v}" for k, v in c.inputs.items()),
+                     "outputs": ", ".join(f"{k}={v}" for k, v in c.outputs.items()),
+                     "params": ", ".join(f"{k}={v}" for k, v in c.params.items()
+                                         if k not in ("pin_order",))} for c in m.cells]
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+        with td:
+            st.code(dot, language="dot")
+            st.download_button("⬇️ Download .dot", dot, file_name=f"{m.name}.dot")
+
+# ------------------------------------------------------------------ schematic -> HDL
+with tab_draw:
+    top1, top2, top3 = st.columns([0.4, 0.3, 0.3])
+    top1.text_input("Module / entity name", key="ed_module")
+    top2.button("🧪 Load sample (half adder)", width="stretch", on_click=load_sample)
+    top3.button("🗑️ Clear canvas", width="stretch", on_click=clear_canvas)
+
+    tools, canvas = st.columns([0.27, 0.73], gap="medium")
+    with tools:
+        st.markdown("#### ➕ Add component")
+        groups = list(PALETTE)
+        group = st.selectbox("Category", groups, key="add_group")
+        kind = st.selectbox("Component", PALETTE[group], format_func=lambda k: KIND_LABEL[k],
+                            key="add_kind")
+        existing = {c["name"] for c in ss.comps.values()}
+        with st.form("add_form", clear_on_submit=False, border=False):
+            name = st.text_input("Name", value=default_name(kind, existing),
+                                 key=f"add_name_{kind}_{len(existing)}")
+            opts = comp_form(kind, {}, f"add_{kind}")
+            submitted = st.form_submit_button("Add to canvas", type="primary", width="stretch")
+        if submitted:
+            nm = name.strip() or default_name(kind, existing)
+            if nm in existing:
+                st.error(f"Name '{nm}' is already used.")
+            else:
+                nid = new_id()
+                ss.comps[nid] = {"kind": kind, "name": nm, **opts}
+                count = len(ss.comps)
+                x = 20 if kind == "IN" else (760 if kind == "OUT" else 200 + 140 * (count % 4))
+                same_col = [n.position["y"] for n in ss.flow.nodes if abs(n.position["x"] - x) < 140]
+                y = (max(same_col) + 90) if same_col else 30
+                push_state(ss.flow.nodes + [make_node(nid, ss.comps[nid], (x, y))], ss.flow.edges)
+                st.rerun()
+
+        sel = ss.sel if ss.sel in ss.comps else None
+        if sel:
+            c = ss.comps[sel]
+            st.markdown(f"#### 🔧 Selected: `{c['name']}`")
+            st.caption(KIND_LABEL.get(c["kind"], c["kind"]))
+            with st.form(f"edit_{sel}", border=False):
+                new_name = st.text_input("Name", c["name"], key=f"ed_name_{sel}")
+                eopts = comp_form(c["kind"], c, f"ed_{sel}")
+                b1, b2 = st.columns(2)
+                apply_ = b1.form_submit_button("Apply", type="primary", width="stretch")
+                delete_ = b2.form_submit_button("Delete", width="stretch")
+            if apply_:
+                others = {x["name"] for k, x in ss.comps.items() if k != sel}
+                if new_name.strip() in others:
+                    st.error("That name is already used.")
+                else:
+                    c.update(eopts)
+                    c["name"] = new_name.strip() or c["name"]
+                    valid_in = set(in_pins(c))
+                    valid_out = set(out_pins(c))
+                    for e in ss.flow.edges:
+                        sp, dp = ss.pins.get(e.id, (None, None))
+                        if e.target == sel and dp not in valid_in:
+                            ss.pins[e.id] = (sp, None)
+                        if e.source == sel and sp not in valid_out:
+                            ss.pins[e.id] = ((out_pins(c) or [None])[0], dp)
+                    for e in ss.flow.edges:
+                        sp, dp = ss.pins.get(e.id, (None, None))
+                        if e.target == sel and dp is None:
+                            ss.pins[e.id] = (sp, free_pin(sel, exclude_edge=e.id))
+                    push_state()
+                    st.rerun()
+            if delete_:
+                del ss.comps[sel]
+                ss.sel = None
+                push_state([n for n in ss.flow.nodes if n.id != sel],
+                           [e for e in ss.flow.edges if sel not in (e.source, e.target)])
+                st.rerun()
+        else:
+            st.info("Click a component on the canvas to edit or delete it.", icon="🖱️")
+
+    with canvas:
+        st.markdown('<span class="small-note">Drag from the <b>right</b> handle of a component to the '
+                    '<b>left</b> handle of another to draw a wire. Right-click a wire or component '
+                    'to delete it. Input pins are assigned automatically — change them below.</span>',
+                    unsafe_allow_html=True)
+        ret = streamlit_flow(f"flow_{ss.flow_key}", ss.flow, height=560, fit_view=True,
+                             allow_new_edges=True, get_node_on_click=True, get_edge_on_click=False,
+                             show_minimap=False, show_controls=True, enable_node_menu=True,
+                             enable_edge_menu=True, enable_pane_menu=False, hide_watermark=True)
+        if ret is not ss.flow and ret.timestamp >= ss.flow.timestamp:
+            if ret.selected_id != ss.sel and ret.selected_id in ss.comps:
+                ss.sel = ret.selected_id
+                sync_from_canvas(ret)
+                st.rerun()
+            sync_from_canvas(ret)  # pushed labels reach the canvas on the next run
+
+        # pin assignment
+        assignable = [e for e in ss.flow.edges if e.source in ss.comps and e.target in ss.comps and
+                      (pin_matters(ss.comps[e.target]) or len(out_pins(ss.comps[e.source])) > 1)]
+        if assignable:
+            with st.expander(f"🔌 Pin assignment ({len(assignable)} wire(s) where the pin matters)",
+                             expanded=True):
+                changed = False
+                for e in assignable:
+                    sc, dc = ss.comps[e.source], ss.comps[e.target]
+                    sp, dp = ss.pins.get(e.id, (None, None))
+                    c1, c2, c3 = st.columns([0.4, 0.3, 0.3])
+                    c1.markdown(f"`{sc['name']}` → `{dc['name']}`")
+                    sopts = out_pins(sc)
+                    if len(sopts) > 1:
+                        nsp = c2.selectbox("from pin", sopts, sopts.index(sp) if sp in sopts else 0,
+                                           key=f"sp_{e.id}", label_visibility="collapsed")
+                    else:
+                        nsp = sp
+                        c2.markdown("<span class='small-note'>output</span>", unsafe_allow_html=True)
+                    dopts = in_pins(dc)
+                    if pin_matters(dc) and dopts:
+                        ndp = c3.selectbox("to pin", dopts, dopts.index(dp) if dp in dopts else 0,
+                                           format_func=lambda p, k=dc["kind"]: PIN_HINT.get((k, p), p),
+                                           key=f"dp_{e.id}", label_visibility="collapsed")
+                    else:
+                        ndp = dp
+                    if (nsp, ndp) != (sp, dp):
+                        ss.pins[e.id] = (nsp, ndp)
+                        changed = True
+                if changed:
+                    push_state()
+                    st.rerun()
+
+    # ---- generated HDL
+    st.divider()
+    if not ss.comps:
+        st.info("The canvas is empty. Add **Input port**, gates and **Output port** components from the "
+                "left panel, then wire them together — or load a sample / open a module from the "
+                "**HDL → Schematic** tab.", icon="✏️")
+    else:
+        mod = to_module(ss.ed_module.strip() or "top", ss.comps, wires())
+        mod.params = dict(ss.ed_params)
+        for w in mod.warnings:
+            st.warning(w, icon="⚠️")
+        gv, gh, gp = st.tabs(["Verilog", "VHDL", "Clean schematic preview"])
+        try:
+            v_code = to_verilog(mod)
+            h_code = to_vhdl(mod)
+        except Exception as exc:
+            st.error(f"Could not generate code: {exc!r}")
+            v_code = h_code = ""
+        with gv:
+            st.code(v_code, language="verilog")
+            st.download_button("⬇️ Download .v", v_code, file_name=f"{mod.name}.v", key="dl_ev")
+        with gh:
+            st.code(h_code, language="vhdl")
+            st.download_button("⬇️ Download .vhd", h_code, file_name=f"{mod.name}.vhd", key="dl_eh")
+        with gp:
+            st.graphviz_chart(to_dot(mod, splines="spline"), width="stretch")
+
+# ------------------------------------------------------------------ help
+with tab_help:
+    st.markdown("""
+### What this app does
+* **HDL → Schematic** parses synthesizable **Verilog** (`.v`, a little SystemVerilog) or **VHDL**
+  (`.vhd`) and draws a gate-level schematic using IEC-style symbols
+  (`&` AND, `≥1` OR, `=1` XOR, a small circle `○` marks an inverted output).
+  It also translates the design to the other language (Verilog ⇄ VHDL).
+* **Schematic → HDL** lets you draw a circuit with ports, gates, arithmetic, multiplexers,
+  flip-flops and submodule instances and generates **both Verilog and VHDL**.
+
+### Schematic legend
+| Symbol | Meaning |
+|---|---|
+| blue arrow box | input port |
+| green arrow box | output port |
+| thick blue wire, `/8` | 8-bit bus |
+| red dashed wire | clock net |
+| `DFF` with `▷` | rising-edge flip-flop (`▷○` = falling edge) |
+| `MUX` pins `0` / `1` / `S` | data when select = 0 / 1, select |
+| purple text | constant |
+
+### Supported HDL subset
+**Verilog:** `module` (ANSI & non-ANSI ports, parameters), `wire/reg/logic`, `assign`,
+gate primitives (`and`, `or`, `xor`, `nand`, `nor`, `xnor`, `not`, `buf`), module instances
+(named & positional), `always @(*)`, `always @(posedge clk [or posedge/negedge rst])`,
+`if/else`, `case`, all common operators, part selects, concatenation and replication, `` `define ``.
+
+**VHDL:** `entity` (generics, ports), `architecture`, signals/constants, concurrent assignments,
+`when … else`, `with … select`, entity/component instantiation, clocked processes with
+`rising_edge` / `falling_edge` (sync or async reset), combinational processes, `if/elsif`,
+`case`, `numeric_std` conversions, `(others => '0')`.
+
+**Not supported (skipped with a warning):** loops, `generate`, functions/tasks, memories, latches
+are flagged.
+
+### Drawing tips
+* Add components from the left panel. Each gets a unique name used in the generated code.
+* Drag from a component's **right** handle to another component's **left** handle to connect.
+* For components where the input order matters (MUX, DFF, subtractor, comparators, shifts,
+  submodules) pick the pin in **Pin assignment**.
+* One wire per pair of components: to feed the same signal into two pins of one component,
+  route it through a **Buffer**.
+* Bus widths are inferred from the ports and constants; set port widths when you add them.
+* Generated VHDL targets **VHDL-2008** (reading output ports, reduction operators).
+""")

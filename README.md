@@ -1,0 +1,53 @@
+# HDL Schematic Studio
+
+A Streamlit app that
+
+* **HDL → Schematic**: parses **Verilog** or **VHDL** and draws a gate-level schematic
+  (IEC 60617-style symbols, buses, clock nets, registers, submodule instances), and
+  translates the design to the other language (Verilog ⇄ VHDL).
+* **Schematic → HDL**: lets you draw a circuit on a canvas (ports, gates, arithmetic,
+  comparators, MUX, constants, slices/concatenation, D flip-flops, submodules) and generates
+  **both Verilog and VHDL**.
+
+## Run
+
+```bash
+python3.12 -m venv .venv            # Python 3.10–3.13
+.venv/bin/pip install -r requirements.txt
+.venv/bin/streamlit run app.py
+```
+
+No Graphviz installation is needed — Streamlit renders the schematic in the browser.
+
+## Tests
+
+```bash
+.venv/bin/pip install pytest
+PYTHONPATH=. .venv/bin/python -m pytest -q tests
+```
+
+The tests include a small netlist simulator that checks that every example stays
+behaviourally identical after Verilog → VHDL, VHDL → Verilog and HDL → canvas → HDL round trips.
+
+## Project layout
+
+| Path | Purpose |
+|---|---|
+| `app.py` | Streamlit UI |
+| `hdlviz/verilog_parser.py` | Verilog (synthesizable subset) → netlist |
+| `hdlviz/vhdl_parser.py` | VHDL (synthesizable subset) → netlist |
+| `hdlviz/builder.py` | expressions / always-blocks / processes → cells, register inference |
+| `hdlviz/ir.py` | language-neutral netlist, width inference |
+| `hdlviz/render.py` | netlist → Graphviz DOT schematic |
+| `hdlviz/codegen.py` | netlist → Verilog / VHDL-2008 |
+| `hdlviz/editor.py` | canvas components & wires ⇄ netlist |
+| `hdlviz/examples.py` | built-in examples |
+
+## Limitations
+
+* Synthesizable subset only. `generate`, loops, functions/tasks, memories and
+  `casez`/`casex` wildcards are skipped or simplified (a warning is shown).
+* Values are treated as unsigned; `signed` arithmetic is not modelled.
+* Generated VHDL targets VHDL-2008 (reads output ports, uses reduction operators).
+* On the canvas, only one wire can connect a given pair of components; route a second
+  connection through a Buffer.
