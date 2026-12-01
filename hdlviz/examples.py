@@ -373,3 +373,98 @@ begin
 end architecture rtl;
 """,
 }
+
+# What each example does and what to look at (Markdown, shown next to the editor).
+VERILOG_NOTES = {
+    "Full adder (gates)": (
+        "Adds three 1-bit inputs `a`, `b`, `cin` and outputs a 1-bit `sum` and the carry `cout`. "
+        "Built from **gate primitives** (`xor`, `and`) plus `assign` statements.\n\n"
+        "**Look at:** the timing chart in *All combinations* mode is the full-adder truth table — "
+        "`sum` is high when an odd number of inputs are 1, `cout` when at least two are."),
+    "4-bit counter (async reset, enable)": (
+        "A 4-bit up-counter. `rst_n` (active low) clears it **asynchronously**; while `en` is 1 "
+        "it adds 1 on every rising edge of `clk`. `overflow` is 1 when the count is 15 and the "
+        "next edge will wrap to 0.\n\n"
+        "**Look at:** one `DFF` with `EN` and `RST` pins in the schematic; in the timing chart "
+        "the count holds while `en` is low and wraps from F to 0."),
+    "4:1 multiplexer (case)": (
+        "Selects one of four 8-bit inputs `d0`…`d3` according to the 2-bit `sel` and drives it "
+        "to `y`. Written as a `case` inside `always @(*)`, i.e. **combinational** logic "
+        "(no clock).\n\n"
+        "**Look at:** the `case` becomes a chain of comparators and 2:1 MUXes."),
+    "Tiny ALU": (
+        "A 4-bit arithmetic/logic unit. `op` chooses the operation: 0 = `a + b`, 1 = `a - b`, "
+        "2 = `a & b`, 3 = `a | b`. `zero` is 1 when the result is 0. Results wrap around at "
+        "4 bits.\n\n"
+        "**Look at:** the nested `?:` operator becomes a MUX tree; check results in the timing "
+        "chart (hex), e.g. E + 6 = 4 after wrap-around."),
+    "Ripple-carry adder (hierarchy)": (
+        "A 4-bit adder `adder4` made of four instances of the `full_adder` module; each stage's "
+        "carry-out feeds the next stage's carry-in (*ripple carry*). Shows **module "
+        "instantiation** and **hierarchy**.\n\n"
+        "**Look at:** choose `adder4` or `full_adder` in *Module to display*; the timing chart "
+        "simulates through the submodules (`s` = `x + y + ci`, `co` = carry out)."),
+    "Shift register": (
+        "A 4-bit serial-in, parallel-out shift register. On each rising edge the bits move one "
+        "place towards the MSB and `din` enters at bit 0. `rst` clears it **synchronously** "
+        "(only on a clock edge).\n\n"
+        "**Look at:** in the timing chart a 1 on `din` walks through `q` as 1, 3, 7, F…"),
+    "Up/down counter (load)": (
+        "A 4-bit counter with priorities: `rst` (clear) > `load` (copy `d` into the counter) > "
+        "count up when `up` = 1, down when `up` = 0. Everything is **synchronous** to `clk`.\n\n"
+        "**Look at:** the `if / else if` chain becomes a chain of MUXes in front of the "
+        "register; in the timing chart the count jumps to `d` in the cycle after `load` is 1."),
+    "Sequence detector FSM (101)": (
+        "A **Moore finite-state machine** that watches the serial input `din` and raises "
+        "`found` for one clock cycle after it has seen the bits 1, 0, 1 (overlapping "
+        "sequences count). States: IDLE (0) → GOT1 (1) → GOT10 (2) → FOUND (3), written with "
+        "`localparam`.\n\n"
+        "**Look at:** the internal `state` register (orange) in the timing chart — `found` is "
+        "high exactly while `state` = 3."),
+    "LFSR (4-bit, async reset)": (
+        "A 4-bit **linear-feedback shift register**: shifts left and feeds `q[3] ^ q[2]` back "
+        "into bit 0. Starting from 0001 it runs through all 15 non-zero values before "
+        "repeating — a simple pseudo-random generator. `rst_n` (active low, asynchronous) "
+        "loads 0001.\n\n"
+        "**Look at:** the timing chart shows the 15-step sequence 1, 2, 4, 9, 3, 6, D, A, 5, B, "
+        "7, F, E, C, 8 and then 1 again."),
+}
+
+VHDL_NOTES = {
+    "Full adder": (
+        "VHDL version of the 1-bit full adder: `sum` = `a xor b xor cin`, `cout` is the carry. "
+        "Shows an **entity** (the interface) and an **architecture** (the behaviour) with "
+        "concurrent signal assignments.\n\n"
+        "**Look at:** *All combinations* in the timing chart gives the truth table."),
+    "4-bit counter (async reset, enable)": (
+        "A 4-bit up-counter with a **generic** `WIDTH`. `rst` = '1' clears it immediately "
+        "(asynchronous reset in the process sensitivity list); on `rising_edge(clk)` it adds 1 "
+        "when `en` = '1'. Uses `numeric_std` (`unsigned`) for the addition.\n\n"
+        "**Look at:** the clocked `process` becomes one register with `EN` and `RST`."),
+    "4:1 multiplexer (with/select)": (
+        "Selects one of four 8-bit inputs by `sel` using a **selected signal assignment** "
+        "(`with … select`) — purely combinational.\n\n"
+        "**Look at:** compare with the Verilog `case` version: both give the same MUX tree."),
+    "Tiny ALU (process/case)": (
+        "A 4-bit ALU written as a **combinational process** with `case op is`: \"00\" add, "
+        "\"01\" subtract, \"10\" AND, others OR.\n\n"
+        "**Look at:** a process without a clock produces only combinational logic; the timing "
+        "chart shows the results for random inputs."),
+    "Edge detector (2 entities)": (
+        "Outputs a one-cycle `pulse` when `sig` changes from 0 to 1. A D flip-flop entity "
+        "(`dff`) remembers the previous value of `sig`; `pulse` = `sig and not prev`. Shows "
+        "**two entities** and an `entity work.dff` instantiation.\n\n"
+        "**Look at:** in the timing chart `pulse` goes high when `sig` rises and drops at the "
+        "next rising clock edge, when the flip-flop catches up."),
+    "Shift register": (
+        "VHDL version of the 4-bit shift register: on each rising edge "
+        "`r <= r(2 downto 0) & din` shifts in `din` at the LSB; `rst` = '1' clears it "
+        "synchronously.\n\n"
+        "**Look at:** the `&` (concatenation) becomes a CONCAT block feeding the register."),
+    "Sequence detector FSM (enum)": (
+        "The 1-0-1 sequence detector written the VHDL way: the states are an **enumeration "
+        "type** `(IDLE, GOT1, GOT10, FOUND_S)` and the transitions are a `case` inside a clocked "
+        "process. `found` is '1' while the state is FOUND_S.\n\n"
+        "**Look at:** the enumeration is encoded as 0, 1, 2, 3 in the 2-bit `state` register "
+        "shown in the timing chart."),
+}

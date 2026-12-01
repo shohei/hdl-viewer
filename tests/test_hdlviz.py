@@ -375,3 +375,9 @@ def test_seq_hierarchical_edge_detector():
     m, mods = _seq(VHDL["Edge detector (2 entities)"], "edge_detect")
     tr = combsim.simulate_sequential(m, mods, [{"sig": s} for s in [0, 1, 1, 0, 1]])
     assert [t["pulse"] for t in tr] == [0, 0, 0, 1, 0, 0, 0, 0, 0, 1]
+
+
+def test_every_example_has_a_note():
+    from hdlviz.examples import VERILOG_NOTES, VHDL_NOTES
+    assert set(VERILOG_NOTES) == set(VERILOG) and set(VHDL_NOTES) == set(VHDL)
+    assert all(len(n) > 80 for n in [*VERILOG_NOTES.values(), *VHDL_NOTES.values()])

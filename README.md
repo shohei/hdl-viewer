@@ -21,8 +21,8 @@ python3.12 -m venv .venv            # Python 3.10–3.13
 ```
 
 No Graphviz installation is needed — Streamlit renders the schematic in the browser.
-The code editor loads [Ace](https://ace.c9.io) from cdn.jsdelivr.net, so the browser needs
-internet access.
+The code editor ([Ace](https://ace.c9.io)) and the zoomable schematic view (Graphviz-WASM) are
+loaded from cdn.jsdelivr.net, so the browser needs internet access.
 
 ## Tests
 
@@ -48,6 +48,7 @@ behaviourally identical after Verilog → VHDL, VHDL → Verilog and HDL → can
 | `hdlviz/editor.py` | canvas components & wires ⇄ netlist |
 | `hdlviz/sim.py` | combinational and clocked simulation (hierarchy is flattened) |
 | `hdlviz/wave.py` | timing chart (SVG) |
+| `zoom_view.py` | zoomable schematic view (Graphviz-WASM in the browser) |
 | `hdl_editor/` | Ace-based code editor component; `frontend/hdl_indent.js` is the indenter |
 | `hdlviz/examples.py` | built-in examples |
 

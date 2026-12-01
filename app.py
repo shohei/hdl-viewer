@@ -12,13 +12,14 @@ from hdlviz import HDLError, detect_language, parse_hdl
 from hdlviz.codegen import to_verilog, to_vhdl
 from hdlviz.editor import (KIND_LABEL, PALETTE, PIN_HINT, default_name, from_module, in_pins,
                            node_markdown, out_pins, pin_matters, to_module)
-from hdlviz.examples import VERILOG, VHDL
+from hdlviz.examples import VERILOG, VERILOG_NOTES, VHDL, VHDL_NOTES
 from hdlviz.render import to_dot
 from hdlviz.sim import (clock_port, combinational_issue, exhaustive_vectors, flatten,
                         random_vectors, seq_random_vectors, sequential_issue, simulate,
                         simulate_sequential)
 from hdlviz.wave import Signal, fmt, render_svg
 from hdl_editor import hdl_editor
+from zoom_view import zoomable_graphviz
 
 st.set_page_config(page_title="HDL Schematic Studio", page_icon="🔌", layout="wide")
 
@@ -31,12 +32,15 @@ div.block-container {padding-top: 2.2rem;}
 
 EXAMPLES = {f"Verilog · {k}": v for k, v in VERILOG.items()}
 EXAMPLES.update({f"VHDL · {k}": v for k, v in VHDL.items()})
+NOTES = {f"Verilog · {k}": v for k, v in VERILOG_NOTES.items()}
+NOTES.update({f"VHDL · {k}": v for k, v in VHDL_NOTES.items()})
 SPLINES = {"Curved": "spline", "Polyline": "polyline"}
 
 # ---------------------------------------------------------------- session state
 ss = st.session_state
 ss.setdefault("code", VERILOG["Full adder (gates)"])
-ss.setdefault("code_rev", 0)  # bumped whenever the editor text is replaced from Python
+ss.setdefault("code_rev", 0)
+ss.setdefault("code_origin", "example")  # "example" or "upload": the notes only describe examples  # bumped whenever the editor text is replaced from Python
 ss.setdefault("example", "Verilog · Full adder (gates)")
 ss.setdefault("comps", {})
 ss.setdefault("pins", {})
@@ -52,6 +56,7 @@ if "flow" not in ss:
 def load_example():
     ss.code = EXAMPLES[ss.example]
     ss.code_rev += 1
+    ss.code_origin = "example"
 
 
 def load_upload():
@@ -59,6 +64,7 @@ def load_upload():
     if f is not None:
         ss.code = f.getvalue().decode("utf-8", errors="replace")
         ss.code_rev += 1
+        ss.code_origin = "upload"
 
 
 def lang_of(name: str) -> str:
@@ -389,6 +395,14 @@ with tab_view:
         lang_choice = c2.selectbox("Language", ["Auto-detect", "Verilog", "VHDL"], key="lang")
         st.file_uploader("…or upload a file", type=["v", "sv", "vh", "vhd", "vhdl"],
                          key="upload", on_change=load_upload)
+        note = NOTES.get(ss.example)
+        if note and ss.code_origin == "example":
+            with st.container(border=True):
+                st.markdown(f"📝 **About this example**\n\n{note}")
+                if ss.code != EXAMPLES[ss.example]:
+                    n1, n2 = st.columns([0.68, 0.32], vertical_alignment="center")
+                    n1.caption("You have edited the code — this describes the original example.")
+                    n2.button("↺ Restore original", on_click=load_example, key="restore_example")
         st.markdown("**HDL source**", help="The schematic updates shortly after you stop typing, "
                     "when you click outside the editor, or on Ctrl/Cmd+Enter.")
         hl = detect_language(ss.code) if lang_choice == "Auto-detect" else lang_choice
@@ -420,9 +434,10 @@ with tab_view:
                 splines = SPLINES[st.radio("Wire style", list(SPLINES), key="v_spl", index=0)]
                 show_names = st.checkbox("Show net names", True, key="v_names")
                 show_widths = st.checkbox("Show bus widths", True, key="v_widths")
+                v_height = st.slider("Viewer height (px)", 300, 1200, 460, 20, key="v_height")
             dot = to_dot(m, rankdir=rankdir, splines=splines, show_names=show_names,
                          show_widths=show_widths)
-            st.graphviz_chart(dot, width="stretch")
+            zoomable_graphviz(dot, height=v_height)
             n_cells = sum(1 for c in m.cells if c.type not in ("BUF", "CONST"))
             n_ff = sum(int(m.width(next(iter(c.outputs.values())))) for c in m.cells if c.type == "DFF")
             k1, k2, k3, k4 = st.columns(4)
@@ -643,6 +658,10 @@ with tab_help:
   immediately. Registers start at 0 and reset inputs are asserted during the first cycle of the
   random stimulus. Internal registers (e.g. an FSM `state`) are shown in orange.
 * Submodules are simulated too. Hover a bus segment to see its value.
+
+### Schematic viewer
+Mouse wheel zooms around the pointer, dragging pans, double-click (or *Fit*) shows the whole
+circuit. The viewer height can be changed under *View options*.
 
 ### Schematic legend
 | Symbol | Meaning |
