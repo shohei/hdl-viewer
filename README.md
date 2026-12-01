@@ -6,7 +6,8 @@ A Streamlit app that
   (IEC 60617-style symbols, buses, clock nets, registers, submodule instances), and
   translates the design to the other language (Verilog ⇄ VHDL).
   The source editor has syntax highlighting, auto-indent on Enter and **Ctrl+I** to re-indent the
-  whole file; combinational modules also get a **timing chart** (all/random/custom input vectors).
+  whole file. The viewer also draws a **timing chart** — zero-delay for combinational modules,
+  clocked (single clock) for sequential ones such as counters, shift registers and FSMs.
 * **Schematic → HDL**: lets you draw a circuit on a canvas (ports, gates, arithmetic,
   comparators, MUX, constants, slices/concatenation, D flip-flops, submodules) and generates
   **both Verilog and VHDL**.
@@ -45,7 +46,7 @@ behaviourally identical after Verilog → VHDL, VHDL → Verilog and HDL → can
 | `hdlviz/render.py` | netlist → Graphviz DOT schematic |
 | `hdlviz/codegen.py` | netlist → Verilog / VHDL-2008 |
 | `hdlviz/editor.py` | canvas components & wires ⇄ netlist |
-| `hdlviz/sim.py` | zero-delay simulation of combinational modules |
+| `hdlviz/sim.py` | combinational and clocked simulation (hierarchy is flattened) |
 | `hdlviz/wave.py` | timing chart (SVG) |
 | `hdl_editor/` | Ace-based code editor component; `frontend/hdl_indent.js` is the indenter |
 | `hdlviz/examples.py` | built-in examples |

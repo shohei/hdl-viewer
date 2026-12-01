@@ -317,3 +317,61 @@ def test_js_indenter_keeps_examples_and_formats(tmp_path):
     assert out[-1] == ("module m;\n    always @(*)\n        if (a)\n            if (b)\n"
                        "                y = 1;\n            else\n                y = 2;\n"
                        "        else\n            y = 3;\nendmodule")
+
+
+# ------------------------------------------------------------------ sequential timing chart
+def _seq(src, top=None):
+    mods = parse_hdl(src)
+    by_name = {m.name: m for m in mods}
+    m = by_name[top] if top else mods[-1]
+    assert combsim.sequential_issue(m, by_name) is None
+    return m, by_name
+
+
+def _after_edges(trace, name):
+    return [t[name] for t in trace[0::2]]  # value just after each rising edge
+
+
+def test_body_localparam_is_a_constant():
+    m = parse_hdl("module a(input x, output [1:0] y); localparam K = 2'd2, J = 2'd1;\n"
+                  "assign y = x ? K : J; endmodule")[0]
+    assert "K" not in m.nets and "J" not in m.nets
+    assert simulate(m, [{"x": 1}, {"x": 0}]) == [{"y": 2}, {"y": 1}]
+
+
+def test_seq_counter_counts_and_resets():
+    m, mods = _seq(VERILOG["4-bit counter (async reset, enable)"])
+    vecs = [{"rst_n": 0, "en": 1}] + [{"rst_n": 1, "en": 1}] * 18
+    q = _after_edges(combsim.simulate_sequential(m, mods, vecs), "count")
+    assert q[:3] == [0, 0, 1] and q[17] == 0 and q[18] == 1  # wraps after 15
+
+
+def test_seq_async_reset_acts_immediately():
+    m, mods = _seq(VERILOG["4-bit counter (async reset, enable)"])
+    vecs = [{"rst_n": 0, "en": 1}] + [{"rst_n": 1, "en": 1}] * 5 + [{"rst_n": 0, "en": 1}]
+    tr = combsim.simulate_sequential(m, mods, vecs)
+    assert tr[12]["count"] == 5 and tr[13]["count"] == 0  # cleared at the falling edge, no clock
+
+
+def test_seq_lfsr_has_period_15():
+    m, mods = _seq(VERILOG["LFSR (4-bit, async reset)"])
+    vecs = [{"rst_n": 0}] + [{"rst_n": 1}] * 31
+    q = _after_edges(combsim.simulate_sequential(m, mods, vecs), "q")[1:]
+    assert len(set(q[:15])) == 15 and 0 not in q and q[:15] == q[15:30]
+
+
+@pytest.mark.parametrize("lang,name", [("Verilog", "Sequence detector FSM (101)"),
+                                       ("VHDL", "Sequence detector FSM (enum)")])
+def test_seq_fsm_detects_101(lang, name):
+    m, mods = _seq((VERILOG if lang == "Verilog" else VHDL)[name])
+    bits = [0, 1, 0, 1, 0, 1, 1, 0, 0, 1]
+    vecs = [{"rst": 1, "din": 0}] + [{"rst": 0, "din": b} for b in bits] + [{"rst": 0, "din": 0}]
+    found = _after_edges(combsim.simulate_sequential(m, mods, vecs), "found")
+    # 'found' rises one cycle after the last '1' of each 1-0-1 (overlapping) has been sampled
+    assert [i for i, f in enumerate(found) if f] == [5, 7]
+
+
+def test_seq_hierarchical_edge_detector():
+    m, mods = _seq(VHDL["Edge detector (2 entities)"], "edge_detect")
+    tr = combsim.simulate_sequential(m, mods, [{"sig": s} for s in [0, 1, 1, 0, 1]])
+    assert [t["pulse"] for t in tr] == [0, 0, 0, 1, 0, 0, 0, 0, 0, 1]

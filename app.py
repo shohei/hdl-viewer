@@ -14,8 +14,9 @@ from hdlviz.editor import (KIND_LABEL, PALETTE, PIN_HINT, default_name, from_mod
                            node_markdown, out_pins, pin_matters, to_module)
 from hdlviz.examples import VERILOG, VHDL
 from hdlviz.render import to_dot
-from hdlviz.sim import (combinational_issue, exhaustive_vectors, input_bits, random_vectors,
-                        simulate)
+from hdlviz.sim import (clock_port, combinational_issue, exhaustive_vectors, flatten,
+                        random_vectors, seq_random_vectors, sequential_issue, simulate,
+                        simulate_sequential)
 from hdlviz.wave import Signal, fmt, render_svg
 from hdl_editor import hdl_editor
 
@@ -72,66 +73,99 @@ def timing_chart(m, modules):
     st.divider()
     st.subheader("⏱️ Timing chart")
     mods = {x.name: x for x in modules}
-    why = combinational_issue(m, mods)
-    if why:
-        st.info(f"The timing chart is available for combinational logic only — {why}.", icon="ℹ️")
-        return
     ins = [p for p in m.ports if p.direction == "input"]
     outs = [p for p in m.ports if p.direction != "input"]
     if not outs:
         st.info("This module has no outputs to plot.", icon="ℹ️")
         return
-    bits = input_bits(m)
-    modes = (["All combinations"] if bits <= 8 else []) + ["Random", "Custom"]
+    seq = combinational_issue(m, mods) is not None
+    if seq:
+        why = sequential_issue(m, mods)
+        if why:
+            st.info(f"No timing chart for this module: {why}.", icon="ℹ️")
+            return
+        clk = clock_port(m, mods)
+        data_ins = [p for p in ins if p.name != clk]
+    else:
+        clk = None
+        data_ins = ins
+    bits = sum(p.width for p in data_ins)
+    modes = (["All combinations"] if not seq and bits <= 8 else []) + ["Random", "Custom"]
     c1, c2, c3, c4 = st.columns([0.36, 0.2, 0.2, 0.24], vertical_alignment="bottom")
-    mode = c1.radio("Stimulus", modes, horizontal=True, key=f"tc_mode_{bits <= 8}",
-                    help="Zero-delay simulation: each step applies one input vector and shows the "
-                         "settled outputs.")
+    mode = c1.radio("Stimulus", modes, horizontal=True, key=f"tc_mode_{len(modes)}",
+                    help=("Clocked simulation: inputs change at the falling edge, registers update "
+                          "at the rising edge (asynchronous resets act immediately). Registers "
+                          "start at 0; reset inputs are asserted during the first cycle."
+                          if seq else
+                          "Zero-delay simulation: each step applies one input vector and shows "
+                          "the settled outputs."))
     radix = RADIX[c2.selectbox("Bus values", list(RADIX), key="tc_radix")]
     show_wires = c3.checkbox("Show internal nets", key="tc_wires")
+    unit = "Cycles" if seq else "Steps"
     if mode == "All combinations":
         vectors = exhaustive_vectors(m)
         c4.caption(f"{len(vectors)} steps ({bits} input bit{'s' * (bits != 1)})")
     elif mode == "Random":
         r1, r2 = c4.columns([0.6, 0.4], vertical_alignment="bottom")
-        n = r1.number_input("Steps", 2, 512, 32, key="tc_steps")
+        n = r1.number_input(unit, 2, 512, 24 if seq else 32, key=f"tc_steps_{seq}")
         if r2.button("🎲", help="New random vectors"):
             ss.tc_seed = ss.get("tc_seed", 0) + 1
-        vectors = random_vectors(m, int(n), seed=ss.get("tc_seed", 0))
+        seed = ss.get("tc_seed", 0)
+        vectors = (seq_random_vectors(m, mods, int(n), seed) if seq
+                   else random_vectors(m, int(n), seed=seed))
     else:
-        start = exhaustive_vectors(m)[:16] if bits <= 8 else random_vectors(m, 16)
-        df = pd.DataFrame(start, columns=[p.name for p in ins])
-        c4.caption("Edit, add or delete rows below (decimal values).")
-        cfg = {p.name: st.column_config.NumberColumn(f"{p.name}" + (f" [{p.width - 1}:0]" if p.width > 1 else ""),
-                                                     min_value=0, max_value=(1 << p.width) - 1,
-                                                     step=1, format="%d")
-               for p in ins}
-        sig = "_".join(f"{p.name}{p.width}" for p in ins)
-        edited = st.data_editor(df, num_rows="dynamic", column_config=cfg, hide_index=False,
-                                key=f"tc_custom_{m.name}_{sig}", height=220)
-        vectors = [{p.name: int(r[p.name]) if pd.notna(r[p.name]) else 0 for p in ins}
+        if seq:
+            start = seq_random_vectors(m, mods, 16)
+        else:
+            start = exhaustive_vectors(m)[:16] if bits <= 8 else random_vectors(m, 16)
+        df = pd.DataFrame(start, columns=[p.name for p in data_ins])
+        c4.caption(f"One row per {'clock cycle' if seq else 'step'} — edit, add or delete rows "
+                   "(decimal values).")
+        cfg = {p.name: st.column_config.NumberColumn(
+                   p.name + (f" [{p.width - 1}:0]" if p.width > 1 else ""), min_value=0,
+                   max_value=(1 << p.width) - 1, step=1, format="%d") for p in data_ins}
+        sig = "_".join(f"{p.name}{p.width}" for p in data_ins)
+        edited = st.data_editor(df, num_rows="dynamic", column_config=cfg,
+                                key=f"tc_custom_{m.name}_{sig}_{seq}", height=220)
+        vectors = [{p.name: int(r[p.name]) if pd.notna(r[p.name]) else 0 for p in data_ins}
                    for _, r in edited.iterrows()]
     if not vectors:
         st.caption("No input vectors to simulate.")
         return
     try:
-        values = simulate(m, mods, vectors)
+        values = simulate_sequential(m, mods, vectors) if seq else simulate(m, mods, vectors)
     except Exception as exc:  # keep the page alive on unsupported constructs
         st.warning(f"Could not simulate this module: {exc!r}")
         return
-    signals = [Signal(p.name, p.width, [v.get(p.name, 0) for v in values], "input") for p in ins]
-    signals += [Signal(p.name, p.width, [v.get(p.name, 0) for v in values], "output") for p in outs]
+
+    def row(name, width, kind):
+        return Signal(name, width, [v.get(name, 0) for v in values], kind)
+
+    signals = [row(clk, 1, "clock")] if clk else []
+    signals += [row(p.name, p.width, "input") for p in data_ins]
+    signals += [row(p.name, p.width, "output") for p in outs]
+    ports = {p.name for p in m.ports}
+    if seq:  # named registers that are not outputs
+        flat = flatten(m, mods)
+        regs = [next(iter(c.outputs.values())) for c in flat.cells if c.type == "DFF"]
+        signals += [row(q, flat.width(q), "reg") for q in regs
+                    if q not in ports and not q.split(".")[-1].startswith("_")]
     if show_wires:
-        ports = {p.name for p in m.ports}
-        for net in sorted(n for n in m.nets if not n.startswith("_") and n not in ports):
-            signals.append(Signal(net, m.width(net), [v.get(net, 0) for v in values], "wire"))
-    svg = render_svg(signals, radix)
+        shown = {s.name for s in signals}
+        nets = flatten(m, mods).nets if seq else m.nets
+        for net in sorted(n for n in nets if n not in shown and n not in ports
+                          and not n.split(".")[-1].startswith("_")):
+            signals.append(row(net, nets[net], "wire"))
+    svg = render_svg(signals, radix, sub=2 if seq else 1)
     svg_h = int(svg.split("height='", 1)[1].split("'", 1)[0])
     components.html("<body style='margin:0'><div style='overflow-x:auto'>" + svg + "</div></body>",
                     height=svg_h + 18)
-    with st.expander("Truth table"):
-        rows = [{s.name: fmt(s.values[i], s.width, radix) for s in signals}
-                for i in range(len(vectors))]
+    with st.expander("Table"):
+        pick = values[0::2] if seq else values  # sequential: value after each rising edge
+        rows = [{s.name: fmt(v.get(s.name, 0), s.width, radix) for s in signals if s.kind != "clock"}
+                for v in pick]
+        if seq:
+            st.caption("Values just after each rising clock edge.")
         st.dataframe(pd.DataFrame(rows), width="stretch")
 
 
@@ -602,9 +636,13 @@ with tab_help:
 * Tab / Shift+Tab indent or outdent the selection; Ctrl/Cmd+Enter applies the code immediately.
 
 ### Timing chart
-For combinational modules (no registers or latches; submodules are simulated too) the viewer
-shows a zero-delay timing chart: all input combinations (up to 8 input bits), random vectors, or
-your own vectors typed into a table. Hover a bus segment to see its value.
+* **Combinational modules:** zero-delay simulation; all input combinations (up to 8 input bits),
+  random vectors, or your own vectors typed into a table.
+* **Sequential modules** (single clock input): clocked simulation. Inputs change at the falling
+  edge, registers update at the rising edge (dashed red lines), asynchronous resets act
+  immediately. Registers start at 0 and reset inputs are asserted during the first cycle of the
+  random stimulus. Internal registers (e.g. an FSM `state`) are shown in orange.
+* Submodules are simulated too. Hover a bus segment to see its value.
 
 ### Schematic legend
 | Symbol | Meaning |

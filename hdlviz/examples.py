@@ -96,6 +96,69 @@ endmodule
     end
 endmodule
 """,
+    "Up/down counter (load)": """module updown_counter (
+    input  wire       clk,
+    input  wire       rst,
+    input  wire       load,
+    input  wire       up,
+    input  wire [3:0] d,
+    output reg  [3:0] q
+);
+    always @(posedge clk) begin
+        if (rst)
+            q <= 4'd0;
+        else if (load)
+            q <= d;
+        else if (up)
+            q <= q + 4'd1;
+        else
+            q <= q - 4'd1;
+    end
+endmodule
+""",
+    "Sequence detector FSM (101)": """// Moore FSM: 'found' is high for one cycle after the input sequence 1, 0, 1
+module seq101 (
+    input  wire clk,
+    input  wire rst,
+    input  wire din,
+    output wire found
+);
+    localparam IDLE = 2'd0, GOT1 = 2'd1, GOT10 = 2'd2, FOUND = 2'd3;
+    reg [1:0] state, next;
+
+    always @(*) begin
+        case (state)
+            IDLE:    next = din ? GOT1  : IDLE;
+            GOT1:    next = din ? GOT1  : GOT10;
+            GOT10:   next = din ? FOUND : IDLE;
+            default: next = din ? GOT1  : GOT10;
+        endcase
+    end
+
+    always @(posedge clk) begin
+        if (rst)
+            state <= IDLE;
+        else
+            state <= next;
+    end
+
+    assign found = (state == FOUND);
+endmodule
+""",
+    "LFSR (4-bit, async reset)": """// Maximal-length 4-bit LFSR: cycles through all 15 non-zero states
+module lfsr4 (
+    input  wire       clk,
+    input  wire       rst_n,
+    output reg  [3:0] q
+);
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            q <= 4'b0001;
+        else
+            q <= {q[2:0], q[3] ^ q[2]};
+    end
+endmodule
+""",
 }
 
 VHDL = {
@@ -226,6 +289,87 @@ architecture rtl of edge_detect is
 begin
     u_dff : entity work.dff port map (clk => clk, d => sig, q => prev);
     pulse <= sig and not prev;
+end architecture rtl;
+""",
+    "Shift register": """library ieee;
+use ieee.std_logic_1164.all;
+
+entity shift_reg is
+    port (
+        clk : in  std_logic;
+        rst : in  std_logic;
+        din : in  std_logic;
+        q   : out std_logic_vector(3 downto 0)
+    );
+end entity shift_reg;
+
+architecture rtl of shift_reg is
+    signal r : std_logic_vector(3 downto 0);
+begin
+    process (clk)
+    begin
+        if rising_edge(clk) then
+            if rst = '1' then
+                r <= (others => '0');
+            else
+                r <= r(2 downto 0) & din;
+            end if;
+        end if;
+    end process;
+
+    q <= r;
+end architecture rtl;
+""",
+    "Sequence detector FSM (enum)": """-- Moore FSM: found is high for one cycle after the input sequence 1, 0, 1
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity seq101 is
+    port (
+        clk   : in  std_logic;
+        rst   : in  std_logic;
+        din   : in  std_logic;
+        found : out std_logic
+    );
+end entity seq101;
+
+architecture rtl of seq101 is
+    type state_t is (IDLE, GOT1, GOT10, FOUND_S);
+    signal state : state_t;
+begin
+    process (clk)
+    begin
+        if rising_edge(clk) then
+            if rst = '1' then
+                state <= IDLE;
+            else
+                case state is
+                    when IDLE =>
+                        if din = '1' then
+                            state <= GOT1;
+                        end if;
+                    when GOT1 =>
+                        if din = '0' then
+                            state <= GOT10;
+                        end if;
+                    when GOT10 =>
+                        if din = '1' then
+                            state <= FOUND_S;
+                        else
+                            state <= IDLE;
+                        end if;
+                    when others =>
+                        if din = '1' then
+                            state <= GOT1;
+                        else
+                            state <= GOT10;
+                        end if;
+                end case;
+            end if;
+        end if;
+    end process;
+
+    found <= '1' when state = FOUND_S else '0';
 end architecture rtl;
 """,
 }

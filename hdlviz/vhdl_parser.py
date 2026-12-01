@@ -368,6 +368,15 @@ class VHDLParser:
             t.expect("is")
             if kw == "subtype":
                 self.types[name] = self.subtype()
+            elif t.peek() == "(":  # enumeration: literals become constants 0, 1, 2, ...
+                t.next()
+                lits = [t.ident()]
+                while t.accept(","):
+                    lits.append(t.ident())
+                t.expect(")")
+                self.types[name] = max(1, (len(lits) - 1).bit_length())
+                for i, lit in enumerate(lits):
+                    self.params[lit] = i
             t.skip_to(";")
             t.accept(";")
         elif kw in ("function", "procedure"):

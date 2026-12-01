@@ -4,8 +4,10 @@ from __future__ import annotations
 import html
 from dataclasses import dataclass
 
-COLORS = {"input": "#1D4ED8", "output": "#15803D", "wire": "#7C3AED"}
-FILLS = {"input": "#DBEAFE", "output": "#DCFCE7", "wire": "#EDE9FE"}
+COLORS = {"clock": "#C62828", "input": "#1D4ED8", "output": "#15803D", "reg": "#B45309",
+          "wire": "#7C3AED"}
+FILLS = {"clock": "#FDECEC", "input": "#DBEAFE", "output": "#DCFCE7", "reg": "#FEF3C7",
+         "wire": "#EDE9FE"}
 GRID = "#E4E4E7"
 TEXT = "#27272A"
 MUTED = "#71717A"
@@ -16,7 +18,7 @@ class Signal:
     name: str
     width: int
     values: list[int]
-    kind: str = "input"  # input | output | wire
+    kind: str = "input"  # clock | input | output | reg | wire
 
 
 def fmt(v: int, width: int, radix: str) -> str:
@@ -31,7 +33,9 @@ def _e(s) -> str:
     return html.escape(str(s))
 
 
-def render_svg(signals: list[Signal], radix: str = "hex", step_w: int | None = None) -> str:
+def render_svg(signals: list[Signal], radix: str = "hex", step_w: int | None = None,
+               sub: int = 1) -> str:
+    """Waveforms; `sub` value slots make one numbered step (2 = half clock periods)."""
     n = max((len(s.values) for s in signals), default=0)
     if not signals or n == 0:
         return "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'></svg>"
@@ -40,8 +44,8 @@ def render_svg(signals: list[Signal], radix: str = "hex", step_w: int | None = N
     if step_w is None:
         widest = max((len(fmt((1 << s.width) - 1, s.width, radix)) for s in signals if s.width > 1),
                      default=1)
-        need = max(30, 12 + 7 * widest)                 # room for the widest bus value
-        step_w = int(max(need, min(80, (980 - label_w) / n)))  # fill ~1000 px when few steps
+        need = max(30, 12 + 7 * widest) / sub           # room for the widest bus value
+        step_w = int(max(need, min(80 / sub, (980 - label_w) / n)))  # fill ~1000 px if short
     row_h, pad_top, amp = 30, 26, 9
     width = label_w + n * step_w + 16
     gaps = sum(1 for a, b in zip(signals, signals[1:]) if a.kind != b.kind)
@@ -52,13 +56,15 @@ def render_svg(signals: list[Signal], radix: str = "hex", step_w: int | None = N
            f"font-size='12'>",
            f"<rect width='{width}' height='{height}' rx='10' fill='white'/>"]
     # time grid
-    for i in range(n + 1):
-        x = x0 + i * step_w
-        out.append(f"<line x1='{x}' y1='{pad_top - 6}' x2='{x}' y2='{height - 8}' stroke='{GRID}' "
+    steps = (n + sub - 1) // sub
+    grid = "#F5C2C2" if sub > 1 else GRID       # with a clock, grid lines mark rising edges
+    for i in range(steps + 1):
+        x = x0 + i * sub * step_w
+        out.append(f"<line x1='{x}' y1='{pad_top - 6}' x2='{x}' y2='{height - 8}' stroke='{grid}' "
                    f"stroke-dasharray='3,3'/>")
-        if i < n and (n <= 40 or i % 5 == 0):
-            out.append(f"<text x='{x + step_w / 2}' y='{pad_top - 10}' fill='{MUTED}' font-size='10' "
-                       f"text-anchor='middle'>{i}</text>")
+        if i < steps and (steps <= 40 or i % 5 == 0):
+            out.append(f"<text x='{x + sub * step_w / 2}' y='{pad_top - 10}' fill='{MUTED}' "
+                       f"font-size='10' text-anchor='middle'>{i}</text>")
     y = pad_top
     prev_kind = None
     for s in signals:

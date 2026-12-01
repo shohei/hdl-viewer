@@ -86,7 +86,7 @@ def subst(e, env: dict, names: set):
 class Builder:
     def __init__(self, module: Module, params: dict[str, int] | None = None):
         self.m = module
-        self.params = params or {}
+        self.params = params if params is not None else {}  # shared with the parser
         self._k = 0
         self._memo: dict[str, str] = {}
 
