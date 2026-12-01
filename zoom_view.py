@@ -35,7 +35,7 @@ _HTML = r"""<!DOCTYPE html>
     <button id="zout" title="Zoom out">&minus;</button>
     <button id="fit" title="Fit to view (double-click)">Fit</button>
   </div>
-  <div id="hint">Wheel: zoom · Drag: pan · Double-click: fit</div>
+  <div id="hint">Ctrl/⌘ + wheel or pinch: zoom · Drag: pan · Double-click: fit</div>
 </div>
 <script type="module">
 const DOT = __DOT__;
@@ -294,6 +294,7 @@ function zoomAt(cx, cy, f) {
 function zoomCenter(f) { const r = box.getBoundingClientRect(); zoomAt(r.left + r.width / 2, r.top + r.height / 2, f); }
 if (svg) {
   box.addEventListener("wheel", (e) => {
+    if (!(e.ctrlKey || e.metaKey)) return;      // plain wheel scrolls the page
     e.preventDefault();
     zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0018)));
   }, { passive: false });
@@ -330,3 +331,127 @@ def zoomable_graphviz(dot: str, height: int = 460, orthogonal: bool = False,
             .replace("__ORTHO__", "true" if orthogonal else "false")
             .replace("__TB__", "true" if rankdir == "TB" else "false"))
     components.html(html, height=height + 2)
+
+
+_WAVE_HTML = r"""<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+  html, body { margin: 0; font-family: "Source Sans Pro", Helvetica, sans-serif; }
+  #bar { display: flex; justify-content: flex-end; align-items: center; gap: 4px; height: 32px; }
+  #bar button { font: 600 14px/1 inherit; min-width: 30px; height: 26px; border-radius: 6px;
+                border: 1px solid #D4D4D8; background: #fff; color: #27272A; cursor: pointer;
+                padding: 0 8px; }
+  #bar button:hover { border-color: #FF4B4B; color: #FF4B4B; }
+  #pct { font-size: 12px; color: #A1A1AA; margin-right: 6px; }
+  #hint { font-size: 11px; color: #A1A1AA; margin-right: auto; }
+  #box { cursor: grab; touch-action: none; user-select: none; border-radius: 10px; overflow: hidden; }
+  #box.drag { cursor: grabbing; }
+  #box svg { display: block; }
+</style></head>
+<body>
+<div id="bar">
+  <span id="hint">Ctrl/⌘ + wheel or pinch: zoom time axis · Drag / Shift + wheel: scroll · Double-click: fit</span>
+  <span id="pct"></span>
+  <button id="zin" title="Zoom in">+</button>
+  <button id="zout" title="Zoom out">&minus;</button>
+  <button id="fit" title="Show all steps">Fit</button>
+  <button id="one" title="Default size">1:1</button>
+</div>
+<div id="box">__SVG__</div>
+<script>
+(function () {
+  "use strict";
+  const box = document.getElementById("box");
+  const svg = box.querySelector("svg");
+  const x0 = +svg.dataset.x0, step = +svg.dataset.step, sub = +svg.dataset.sub, n = +svg.dataset.n;
+  const content = n * step;                       // waveform length at 1:1, in px
+  svg.removeAttribute("viewBox");
+  svg.setAttribute("width", "100%");
+  const wave = svg.querySelector("#wave");
+  const num = (el, a) => parseFloat(el.getAttribute(a));
+  // remember the 1:1 geometry of everything that moves
+  const lines = [...wave.querySelectorAll("line")].map(el => ({ el, x1: num(el, "x1"), x2: num(el, "x2") }));
+  const polys = [...wave.querySelectorAll("polyline, polygon:not(.bus)")].map(el => ({
+    el, pts: el.getAttribute("points").trim().split(/ +/).map(p => p.split(",").map(Number)) }));
+  const hexes = [...wave.querySelectorAll("polygon.bus")].map(el => ({ el, h: el.dataset.hex.split(" ").map(Number) }));
+  const texts = [...wave.querySelectorAll("text")].map(el => ({
+    el, x: num(el, "x"), w: +(el.dataset.w || 0), need: +(el.dataset.need || 0), tick: el.classList.contains("tick") }));
+  const seps = [...svg.querySelectorAll("#names line.sep")];
+  const bg = svg.querySelector("#bg");
+  let k = 1, off = 0, touched = false;   // until the user zooms, keep the initial fit
+
+  const view = () => box.clientWidth;
+  const fitK = () => Math.max(0.02, (view() - x0 - 16) / content);
+  const X = (x) => x0 + (x - x0) * k + off;
+  function clamp() {
+    const minOff = Math.min(0, view() - 16 - x0 - content * k);
+    off = Math.max(minOff, Math.min(0, off));
+  }
+  function draw() {
+    clamp();
+    const W = view();
+    bg.setAttribute("width", W);
+    for (const s of seps) s.setAttribute("x2", W - 8);
+    for (const l of lines) { l.el.setAttribute("x1", X(l.x1)); l.el.setAttribute("x2", X(l.x2)); }
+    for (const p of polys) p.el.setAttribute("points", p.pts.map(([x, y]) => X(x) + "," + y).join(" "));
+    for (const { el, h } of hexes) {
+      const [xa0, xb0, mid, hi, lo] = h, xa = X(xa0), xb = X(xb0), s = Math.min(4, (xb - xa) / 3);
+      el.setAttribute("points", `${xa},${mid} ${xa + s},${hi} ${xb - s},${hi} ${xb},${mid} ${xb - s},${lo} ${xa + s},${lo}`);
+    }
+    const stepPx = step * sub * k;
+    const every = Math.max(1, Math.ceil(22 / stepPx));          // thin out cycle numbers
+    const nice = [1, 2, 5, 10, 20, 50, 100, 200, 500].find(m => m >= every) || every;
+    texts.forEach((t, i) => {
+      t.el.setAttribute("x", X(t.x));
+      let show = true;
+      if (t.tick) show = (+t.el.textContent) % nice === 0;
+      else if (t.w) show = t.w * k >= t.need;
+      t.el.setAttribute("visibility", show ? "visible" : "hidden");
+    });
+    document.getElementById("pct").textContent = Math.round(k * 100) + "%";
+  }
+  function zoomAt(cx, f) {
+    touched = true;
+    const r = box.getBoundingClientRect();
+    const px = Math.max(x0, cx - r.left);                       // keep this time point still
+    const t = (px - x0 - off) / k;
+    k = Math.min(40, Math.max(Math.min(fitK(), 1) * 0.5, k * f));
+    off = px - x0 - t * k;
+    draw();
+  }
+  box.addEventListener("wheel", (e) => {
+    const unit = e.deltaMode === 1 ? 16 : 1;
+    if (e.ctrlKey || e.metaKey) {                 // zoom (a trackpad pinch arrives as ctrl+wheel)
+      e.preventDefault();
+      zoomAt(e.clientX, Math.exp(-e.deltaY * unit * 0.0018));
+    } else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {   // scroll along time
+      e.preventDefault();
+      touched = true; off -= (e.shiftKey ? e.deltaY : e.deltaX) * unit; draw();
+    }                                             // plain vertical wheel scrolls the page
+  }, { passive: false });
+  let drag = null;
+  box.addEventListener("pointerdown", (e) => {
+    drag = e.clientX; box.classList.add("drag"); box.setPointerCapture(e.pointerId);
+  });
+  box.addEventListener("pointermove", (e) => {
+    if (drag === null) return;
+    touched = true; off += e.clientX - drag; drag = e.clientX; draw();
+  });
+  const end = () => { drag = null; box.classList.remove("drag"); };
+  box.addEventListener("pointerup", end); box.addEventListener("pointercancel", end);
+  box.addEventListener("dblclick", () => { k = fitK(); off = 0; draw(); });
+  const mid = () => box.getBoundingClientRect().left + (x0 + view()) / 2;
+  document.getElementById("zin").onclick = () => zoomAt(mid(), 1.5);
+  document.getElementById("zout").onclick = () => zoomAt(mid(), 1 / 1.5);
+  document.getElementById("fit").onclick = () => { k = fitK(); off = 0; draw(); };
+  document.getElementById("one").onclick = () => { k = 1; off = 0; draw(); };
+  const initial = () => { if (!touched) { k = Math.min(1, fitK()); off = 0; } draw(); };
+  new ResizeObserver(initial).observe(box);                      // the frame gets its width late
+  initial();
+})();
+</script></body></html>"""
+
+
+def zoomable_waveform(svg: str, height: int) -> None:
+    """Show a timing chart from hdlviz.wave.render_svg with time-axis zoom and scrolling."""
+    components.html(_WAVE_HTML.replace("__SVG__", svg), height=height + 36)

@@ -51,10 +51,16 @@ def render_svg(signals: list[Signal], radix: str = "hex", step_w: int | None = N
     gaps = sum(1 for a, b in zip(signals, signals[1:]) if a.kind != b.kind)
     height = pad_top + len(signals) * row_h + gaps * 8 + 10
     x0 = label_w
+    # The waveform area (<g id='wave'>) stores time-axis coordinates so a viewer can rescale it
+    # (zoom_view.zoomable_waveform); the names column (<g id='names'>) is drawn on top.
     out = [f"<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}' "
            f"viewBox='0 0 {width} {height}' font-family='Source Sans Pro, Helvetica, sans-serif' "
-           f"font-size='12'>",
-           f"<rect width='{width}' height='{height}' rx='10' fill='white'/>"]
+           f"font-size='12' data-x0='{x0}' data-step='{step_w}' data-sub='{sub}' data-n='{n}'>",
+           f"<defs><clipPath id='wclip'><rect x='{x0 - 4}' y='0' width='100000' height='{height}'/>"
+           f"</clipPath></defs>",
+           f"<rect id='bg' width='{width}' height='{height}' rx='10' fill='white'/>",
+           "<g id='wave' clip-path='url(#wclip)'>"]
+    names = []
     # time grid
     steps = (n + sub - 1) // sub
     grid = "#F5C2C2" if sub > 1 else GRID       # with a clock, grid lines mark rising edges
@@ -62,21 +68,24 @@ def render_svg(signals: list[Signal], radix: str = "hex", step_w: int | None = N
         x = x0 + i * sub * step_w
         out.append(f"<line x1='{x}' y1='{pad_top - 6}' x2='{x}' y2='{height - 8}' stroke='{grid}' "
                    f"stroke-dasharray='3,3'/>")
-        if i < steps and (steps <= 40 or i % 5 == 0):
-            out.append(f"<text x='{x + sub * step_w / 2}' y='{pad_top - 10}' fill='{MUTED}' "
-                       f"font-size='10' text-anchor='middle'>{i}</text>")
+        if i < steps:
+            hide = "" if steps <= 40 or i % 5 == 0 else " visibility='hidden'"
+            out.append(f"<text class='tick' x='{x + sub * step_w / 2}' y='{pad_top - 10}' "
+                       f"fill='{MUTED}' font-size='10' text-anchor='middle'{hide}>{i}</text>")
     y = pad_top
     prev_kind = None
     for s in signals:
         if prev_kind is not None and s.kind != prev_kind:
-            out.append(f"<line x1='8' y1='{y + 3}' x2='{width - 8}' y2='{y + 3}' stroke='#D4D4D8'/>")
+            names.append(f"<line class='sep' x1='8' y1='{y + 3}' x2='{width - 8}' y2='{y + 3}' "
+                         f"stroke='#D4D4D8'/>")
             y += 8
         prev_kind = s.kind
         mid = y + row_h / 2
         hi, lo = mid - amp, mid + amp
         col, fill = COLORS.get(s.kind, TEXT), FILLS.get(s.kind, "#F4F4F5")
         rng = f"<tspan fill='{MUTED}' font-size='10'> [{s.width - 1}:0]</tspan>" if s.width > 1 else ""
-        out.append(f"<text x='12' y='{mid + 4}' fill='{TEXT}' font-weight='600'>{_e(s.name)}{rng}</text>")
+        names.append(f"<text x='12' y='{mid + 4}' fill='{TEXT}' font-weight='600'>"
+                     f"{_e(s.name)}{rng}</text>")
         vals = s.values
         if s.width == 1:
             pts = []
@@ -101,13 +110,19 @@ def render_svg(signals: list[Signal], radix: str = "hex", step_w: int | None = N
                 poly = (f"{xa},{mid} {xa + k},{hi} {xb - k},{hi} {xb},{mid} {xb - k},{lo} "
                         f"{xa + k},{lo}")
                 label = fmt(vals[i], s.width, radix)
-                out.append(f"<polygon points='{poly}' fill='{fill}' stroke='{col}' stroke-width='1.4'>"
+                out.append(f"<polygon class='bus' data-hex='{xa} {xb} {mid} {hi} {lo}' "
+                           f"points='{poly}' fill='{fill}' stroke='{col}' stroke-width='1.4'>"
                            f"<title>{_e(s.name)} = {_e(label)}</title></polygon>")
-                if 7 * len(label) + 6 <= xb - xa:
-                    out.append(f"<text x='{(xa + xb) / 2}' y='{mid + 4}' fill='{TEXT}' "
-                               f"text-anchor='middle' font-family='Source Code Pro, monospace' "
-                               f"font-size='11'>{_e(label)}</text>")
+                need = 7 * len(label) + 6
+                hide = "" if need <= xb - xa else " visibility='hidden'"
+                out.append(f"<text class='val' data-w='{xb - xa}' data-need='{need}' "
+                           f"x='{(xa + xb) / 2}' y='{mid + 4}' fill='{TEXT}' text-anchor='middle' "
+                           f"font-family='Source Code Pro, monospace' font-size='11'{hide}>"
+                           f"{_e(label)}</text>")
                 i = j + 1
         y += row_h
+    out.append("</g>")
+    out.append(f"<g id='names'><rect id='namesbg' x='0' y='0' width='{x0 - 4}' height='{height}' "
+               f"rx='10' fill='white'/>" + "".join(names) + "</g>")
     out.append("</svg>")
     return "".join(out)

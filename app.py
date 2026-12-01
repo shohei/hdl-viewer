@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
 from streamlit_flow import streamlit_flow
 from streamlit_flow.elements import StreamlitFlowEdge, StreamlitFlowNode
 from streamlit_flow.state import StreamlitFlowState
@@ -19,7 +18,7 @@ from hdlviz.sim import (clock_port, combinational_issue, exhaustive_vectors, fla
                         simulate_sequential)
 from hdlviz.wave import Signal, fmt, render_svg
 from hdl_editor import hdl_editor
-from zoom_view import zoomable_graphviz
+from zoom_view import zoomable_graphviz, zoomable_waveform
 
 st.set_page_config(page_title="HDL Schematic Studio", page_icon="🔌", layout="wide")
 
@@ -165,8 +164,7 @@ def timing_chart(m, modules):
             signals.append(row(net, nets[net], "wire"))
     svg = render_svg(signals, radix, sub=2 if seq else 1)
     svg_h = int(svg.split("height='", 1)[1].split("'", 1)[0])
-    components.html("<body style='margin:0'><div style='overflow-x:auto'>" + svg + "</div></body>",
-                    height=svg_h + 18)
+    zoomable_waveform(svg, svg_h)
     with st.expander("Table"):
         pick = values[0::2] if seq else values  # sequential: value after each rising edge
         rows = [{s.name: fmt(v.get(s.name, 0), s.width, radix) for s in signals if s.kind != "clock"}
@@ -668,10 +666,12 @@ with tab_help:
   immediately. Registers start at 0 and reset inputs are asserted during the first cycle of the
   random stimulus. Internal registers (e.g. an FSM `state`) are shown in orange.
 * Submodules are simulated too. Hover a bus segment to see its value.
+* Zoom the time axis with **Ctrl/⌘ + wheel** (or pinch) or the + / − buttons; drag or Shift + wheel
+  scrolls along time; *Fit* shows all steps, *1:1* the default size. Signal names stay in place.
 
 ### Schematic viewer
-Mouse wheel zooms around the pointer, dragging pans, double-click (or *Fit*) shows the whole
-circuit. Under *View options* you can change the viewer height and choose the gate symbols:
+**Ctrl/⌘ + mouse wheel** (or a trackpad pinch) zooms around the pointer, dragging pans,
+double-click (or *Fit*) shows the whole circuit; the plain wheel keeps scrolling the page. Under *View options* you can change the viewer height and choose the gate symbols:
 **distinctive** (ANSI/IEEE shapes: D-shaped AND, curved OR, XOR with a double back line, triangle
 for NOT/buffer, a bubble ○ for inverted outputs) or **rectangular** (IEC boxes with `&`, `≥1`, `=1`).
 Distinctive shapes are used in the left → right layout.
