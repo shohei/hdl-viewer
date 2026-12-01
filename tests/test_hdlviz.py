@@ -247,3 +247,73 @@ def test_drawn_counter_infers_bus_width():
     tr = simulate(m, [{"clk": 0}] * 20)
     assert [t["q"] for t in tr[:18]] == [i % 16 for i in range(18)]
     assert "reg [3:0] cnt;" in to_verilog(m)
+
+
+# ------------------------------------------------------------------ timing chart / simulator
+from hdlviz import sim as combsim  # noqa: E402
+from hdlviz.wave import Signal, render_svg  # noqa: E402
+
+
+@pytest.mark.parametrize("lang,name,src", ALL, ids=[f"{a}:{b}" for a, b, _ in ALL])
+def test_comb_simulator_matches_reference(lang, name, src):
+    mods = parse_hdl(src)
+    by_name = {m.name: m for m in mods}
+    for m in flat(mods):
+        if combsim.combinational_issue(m, by_name):
+            assert any(c.type == "DFF" for c in m.cells)
+            continue
+        vecs = random_vectors(m)
+        got = combsim.simulate(m, by_name, vecs)
+        outs = [p.name for p in m.ports if p.direction == "output"]
+        assert [{k: g[k] for k in outs} for g in got] == simulate(m, vecs)
+
+
+def test_comb_simulator_follows_hierarchy():
+    mods = parse_hdl(VERILOG["Ripple-carry adder (hierarchy)"])
+    by_name = {m.name: m for m in mods}
+    top = by_name["adder4"]
+    assert combsim.combinational_issue(top, by_name) is None
+    vecs = combsim.exhaustive_vectors(top)
+    assert len(vecs) == 2 ** 9
+    for v, r in zip(vecs, combsim.simulate(top, by_name, vecs)):
+        total = v["x"] + v["y"] + v["ci"]
+        assert (r["s"], r["co"]) == (total & 15, total >> 4)
+
+
+def test_sequential_module_has_no_timing_chart():
+    m = parse_hdl(VERILOG["4-bit counter (async reset, enable)"])[0]
+    assert "registers" in combsim.combinational_issue(m, {m.name: m})
+
+
+def test_waveform_svg():
+    svg = render_svg([Signal("a", 1, [0, 1, 1, 0]), Signal("y", 4, [3, 3, 10, 0], "output")])
+    assert svg.startswith("<svg") and svg.endswith("</svg>")
+    assert ">A<" in svg and ">3<" in svg  # bus values in hex
+
+
+# ------------------------------------------------------------------ editor indentation (JS)
+def test_js_indenter_keeps_examples_and_formats(tmp_path):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    js = Path(__file__).resolve().parents[1] / "hdl_editor" / "frontend" / "hdl_indent.js"
+    cases = [["verilog" if lang == "Verilog" else "vhdl", src] for lang, _, src in ALL]
+    cases.append(["verilog", "module m;\nalways @(*)\nif (a)\nif (b)\ny = 1;\nelse\ny = 2;\n"
+                             "else\ny = 3;\nendmodule"])
+    script = tmp_path / "t.js"
+    script.write_text(
+        "const H=require(process.argv[2]);const c=require(process.argv[3]);"
+        "console.log(JSON.stringify(c.map(([l,s])=>H.formatCode(s,l))));")
+    data = tmp_path / "c.json"
+    data.write_text(json.dumps(cases))
+    out = json.loads(subprocess.run([node, str(script), str(js), str(data)], capture_output=True,
+                                    text=True, check=True).stdout)
+    for (_, src), got in zip(cases[:-1], out[:-1]):
+        assert got == src  # formatting well-indented code changes nothing
+    assert out[-1] == ("module m;\n    always @(*)\n        if (a)\n            if (b)\n"
+                       "                y = 1;\n            else\n                y = 2;\n"
+                       "        else\n            y = 3;\nendmodule")

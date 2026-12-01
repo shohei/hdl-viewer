@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from streamlit_flow import streamlit_flow
 from streamlit_flow.elements import StreamlitFlowEdge, StreamlitFlowNode
 from streamlit_flow.state import StreamlitFlowState
@@ -13,6 +14,10 @@ from hdlviz.editor import (KIND_LABEL, PALETTE, PIN_HINT, default_name, from_mod
                            node_markdown, out_pins, pin_matters, to_module)
 from hdlviz.examples import VERILOG, VHDL
 from hdlviz.render import to_dot
+from hdlviz.sim import (combinational_issue, exhaustive_vectors, input_bits, random_vectors,
+                        simulate)
+from hdlviz.wave import Signal, fmt, render_svg
+from hdl_editor import hdl_editor
 
 st.set_page_config(page_title="HDL Schematic Studio", page_icon="🔌", layout="wide")
 
@@ -30,6 +35,7 @@ SPLINES = {"Curved": "spline", "Polyline": "polyline"}
 # ---------------------------------------------------------------- session state
 ss = st.session_state
 ss.setdefault("code", VERILOG["Full adder (gates)"])
+ss.setdefault("code_rev", 0)  # bumped whenever the editor text is replaced from Python
 ss.setdefault("example", "Verilog · Full adder (gates)")
 ss.setdefault("comps", {})
 ss.setdefault("pins", {})
@@ -44,16 +50,89 @@ if "flow" not in ss:
 
 def load_example():
     ss.code = EXAMPLES[ss.example]
+    ss.code_rev += 1
 
 
 def load_upload():
     f = ss.get("upload")
     if f is not None:
         ss.code = f.getvalue().decode("utf-8", errors="replace")
+        ss.code_rev += 1
 
 
 def lang_of(name: str) -> str:
     return "VHDL" if name.lower().endswith((".vhd", ".vhdl")) else "Verilog"
+
+
+# ---------------------------------------------------------------- timing chart
+RADIX = {"Hex": "hex", "Decimal": "dec", "Binary": "bin"}
+
+
+def timing_chart(m, modules):
+    st.divider()
+    st.subheader("⏱️ Timing chart")
+    mods = {x.name: x for x in modules}
+    why = combinational_issue(m, mods)
+    if why:
+        st.info(f"The timing chart is available for combinational logic only — {why}.", icon="ℹ️")
+        return
+    ins = [p for p in m.ports if p.direction == "input"]
+    outs = [p for p in m.ports if p.direction != "input"]
+    if not outs:
+        st.info("This module has no outputs to plot.", icon="ℹ️")
+        return
+    bits = input_bits(m)
+    modes = (["All combinations"] if bits <= 8 else []) + ["Random", "Custom"]
+    c1, c2, c3, c4 = st.columns([0.36, 0.2, 0.2, 0.24], vertical_alignment="bottom")
+    mode = c1.radio("Stimulus", modes, horizontal=True, key=f"tc_mode_{bits <= 8}",
+                    help="Zero-delay simulation: each step applies one input vector and shows the "
+                         "settled outputs.")
+    radix = RADIX[c2.selectbox("Bus values", list(RADIX), key="tc_radix")]
+    show_wires = c3.checkbox("Show internal nets", key="tc_wires")
+    if mode == "All combinations":
+        vectors = exhaustive_vectors(m)
+        c4.caption(f"{len(vectors)} steps ({bits} input bit{'s' * (bits != 1)})")
+    elif mode == "Random":
+        r1, r2 = c4.columns([0.6, 0.4], vertical_alignment="bottom")
+        n = r1.number_input("Steps", 2, 512, 32, key="tc_steps")
+        if r2.button("🎲", help="New random vectors"):
+            ss.tc_seed = ss.get("tc_seed", 0) + 1
+        vectors = random_vectors(m, int(n), seed=ss.get("tc_seed", 0))
+    else:
+        start = exhaustive_vectors(m)[:16] if bits <= 8 else random_vectors(m, 16)
+        df = pd.DataFrame(start, columns=[p.name for p in ins])
+        c4.caption("Edit, add or delete rows below (decimal values).")
+        cfg = {p.name: st.column_config.NumberColumn(f"{p.name}" + (f" [{p.width - 1}:0]" if p.width > 1 else ""),
+                                                     min_value=0, max_value=(1 << p.width) - 1,
+                                                     step=1, format="%d")
+               for p in ins}
+        sig = "_".join(f"{p.name}{p.width}" for p in ins)
+        edited = st.data_editor(df, num_rows="dynamic", column_config=cfg, hide_index=False,
+                                key=f"tc_custom_{m.name}_{sig}", height=220)
+        vectors = [{p.name: int(r[p.name]) if pd.notna(r[p.name]) else 0 for p in ins}
+                   for _, r in edited.iterrows()]
+    if not vectors:
+        st.caption("No input vectors to simulate.")
+        return
+    try:
+        values = simulate(m, mods, vectors)
+    except Exception as exc:  # keep the page alive on unsupported constructs
+        st.warning(f"Could not simulate this module: {exc!r}")
+        return
+    signals = [Signal(p.name, p.width, [v.get(p.name, 0) for v in values], "input") for p in ins]
+    signals += [Signal(p.name, p.width, [v.get(p.name, 0) for v in values], "output") for p in outs]
+    if show_wires:
+        ports = {p.name for p in m.ports}
+        for net in sorted(n for n in m.nets if not n.startswith("_") and n not in ports):
+            signals.append(Signal(net, m.width(net), [v.get(net, 0) for v in values], "wire"))
+    svg = render_svg(signals, radix)
+    svg_h = int(svg.split("height='", 1)[1].split("'", 1)[0])
+    components.html("<body style='margin:0'><div style='overflow-x:auto'>" + svg + "</div></body>",
+                    height=svg_h + 18)
+    with st.expander("Truth table"):
+        rows = [{s.name: fmt(s.values[i], s.width, radix) for s in signals}
+                for i in range(len(vectors))]
+        st.dataframe(pd.DataFrame(rows), width="stretch")
 
 
 # ---------------------------------------------------------------- canvas helpers
@@ -276,9 +355,13 @@ with tab_view:
         lang_choice = c2.selectbox("Language", ["Auto-detect", "Verilog", "VHDL"], key="lang")
         st.file_uploader("…or upload a file", type=["v", "sv", "vh", "vhd", "vhdl"],
                          key="upload", on_change=load_upload)
-        code = st.text_area("HDL source", key="code", height=430,
-                            help="Edit the code — the schematic updates when you click outside "
-                                 "the editor or press Ctrl/Cmd+Enter.")
+        st.markdown("**HDL source**", help="The schematic updates shortly after you stop typing, "
+                    "when you click outside the editor, or on Ctrl/Cmd+Enter.")
+        hl = detect_language(ss.code) if lang_choice == "Auto-detect" else lang_choice
+        edited = hdl_editor(ss.code, ss.code_rev, language=hl, height=430, key="hdl_editor")
+        if edited is not None and edited != ss.code:
+            ss.code = edited
+    code = ss.code
     language = detect_language(code) if lang_choice == "Auto-detect" else lang_choice
     modules = []
     error = None
@@ -318,6 +401,9 @@ with tab_view:
             if st.button("✏️ Open this module in the schematic editor", type="primary",
                          on_click=load_into_editor, args=(m,)):
                 st.success("Loaded into the **Schematic → HDL** tab.")
+
+    if modules and not error:
+        timing_chart(m, modules)
 
     if modules and not error:
         st.divider()
@@ -506,6 +592,19 @@ with tab_help:
   It also translates the design to the other language (Verilog ⇄ VHDL).
 * **Schematic → HDL** lets you draw a circuit with ports, gates, arithmetic, multiplexers,
   flip-flops and submodule instances and generates **both Verilog and VHDL**.
+
+### Code editor
+* Syntax highlighting for Verilog and VHDL.
+* **Enter** opens the new line at the right indentation; closing keywords
+  (`end`, `endcase`, `end if`, `else`, `elsif`, `when`, `)`) snap back when you press Enter.
+* **Ctrl+I** (or the *Format* button) re-indents the whole file. Only leading whitespace changes,
+  and hand-aligned continuation lines keep their alignment.
+* Tab / Shift+Tab indent or outdent the selection; Ctrl/Cmd+Enter applies the code immediately.
+
+### Timing chart
+For combinational modules (no registers or latches; submodules are simulated too) the viewer
+shows a zero-delay timing chart: all input combinations (up to 8 input bits), random vectors, or
+your own vectors typed into a table. Hover a bus segment to see its value.
 
 ### Schematic legend
 | Symbol | Meaning |

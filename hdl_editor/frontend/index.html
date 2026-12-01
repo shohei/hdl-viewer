@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; overflow: hidden;
+               font-family: "Source Sans Pro", sans-serif; }
+  #wrap { border: 1px solid rgba(128, 128, 128, 0.35); border-radius: 8px; overflow: hidden; }
+  #wrap.focus { border-color: #FF4B4B; }
+  #editor { width: 100%; }
+  #bar { display: flex; justify-content: space-between; align-items: center; gap: 8px;
+         font-size: 12px; padding: 0 10px; height: 25px; color: #71717A; white-space: nowrap;
+         border-top: 1px solid rgba(128, 128, 128, 0.25); }
+  #bar button { font: inherit; font-size: 12px; cursor: pointer; border-radius: 6px;
+                padding: 1px 8px; border: 1px solid rgba(128, 128, 128, 0.45);
+                background: transparent; color: inherit; }
+  #bar button:hover { border-color: #FF4B4B; color: #FF4B4B; }
+  #err { padding: 12px; color: #B91C1C; font-size: 14px; display: none; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="editor"></div>
+  <div id="bar">
+    <span id="hint" style="overflow:hidden;text-overflow:ellipsis"
+          title="Enter: auto-indent · Ctrl+I: format the whole file · Tab / Shift+Tab: indent selection · Ctrl/Cmd+Enter: apply now">Ctrl+I: format · Enter: auto-indent</span>
+    <span><span id="pos"></span> &nbsp;<button id="fmt" title="Re-indent the whole file (Ctrl+I)">Format</button></span>
+  </div>
+</div>
+<div id="err">The code editor could not be loaded (no access to cdn.jsdelivr.net?).</div>
+<script src="hdl_indent.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/ace-builds@1.45.2/src-min-noconflict/ace.js"></script>
+<script>
+(function () {
+  "use strict";
+  var BAR = 26;
+  var editor = null, rev = null, lang = "verilog", sendTimer = null, height = 430, dark = null;
+
+  function post(type, extra) {
+    var msg = Object.assign({ isStreamlitMessage: true, type: type }, extra || {});
+    window.parent.postMessage(msg, "*");
+  }
+  function setHeight() { post("streamlit:setFrameHeight", { height: height + BAR + 2 }); }
+
+  function sendNow() {
+    if (sendTimer) { clearTimeout(sendTimer); sendTimer = null; }
+    if (!editor) return;
+    post("streamlit:setComponentValue",
+         { value: { code: editor.getValue(), rev: rev }, dataType: "json" });
+  }
+  function sendSoon() {
+    if (sendTimer) clearTimeout(sendTimer);
+    sendTimer = setTimeout(sendNow, 700);
+  }
+
+  function spaces(n) { return new Array(n + 1).join(" "); }
+
+  // Enter: re-indent the current line if it starts with a closing keyword, then open the new
+  // line at the indentation the language rules give.
+  var ELECTRIC = {
+    verilog: /^(end\w*|join\w*|else\b|begin\b|\))/,
+    vhdl: /^(end\b|elsif\b|else\b|when\b|begin\b|\))/i
+  };
+  function smartNewline(ed) {
+    var sess = ed.session;
+    if (!ed.selection.isEmpty()) sess.remove(ed.getSelectionRange());
+    var pos = ed.getCursorPosition();
+    var cur = sess.getLine(pos.row);
+    var before = cur.slice(0, pos.column), after = cur.slice(pos.column);
+    var lines = sess.getDocument().getLines(0, pos.row).slice();
+    lines[pos.row] = before;
+    var r = HDLIndent.computeIndents(lines, lang, { preserve: false });
+    var trimmed = before.replace(/^[ \t]+/, "");
+    var head = before;
+    if (trimmed && ELECTRIC[lang].test(trimmed)) head = spaces(r.indents[pos.row]) + trimmed;
+    if (!trimmed) head = "";                                  // drop whitespace-only lines
+    var nextIndent = spaces(r.next);
+    var Range = ace.require("ace/range").Range;
+    sess.replace(new Range(pos.row, 0, pos.row, cur.length),
+                 head.replace(/[ \t]+$/, "") + "\n" + nextIndent + after.replace(/^[ \t]+/, ""));
+    ed.moveCursorTo(pos.row + 1, nextIndent.length);
+    ed.clearSelection();
+  }
+
+  function formatAll(ed) {
+    var sess = ed.session;
+    var pos = ed.getCursorPosition();
+    var old = ed.getValue();
+    var neu = HDLIndent.formatCode(old, lang, { preserve: true });
+    if (neu === old) return;
+    var oldLine = sess.getLine(pos.row);
+    var Range = ace.require("ace/range").Range;
+    var last = sess.getLength() - 1;
+    sess.replace(new Range(0, 0, last, sess.getLine(last).length), neu);
+    var newLine = sess.getLine(pos.row) || "";
+    var delta = HDLIndent.leading(newLine) - HDLIndent.leading(oldLine);
+    ed.moveCursorTo(pos.row, Math.max(0, Math.min(newLine.length, pos.column + delta)));
+    ed.clearSelection();
+  }
+
+  function applyTheme(theme) {
+    var isDark = !theme || theme.base !== "light";
+    if (isDark === dark) return;
+    dark = isDark;
+    editor.setTheme(isDark ? "ace/theme/tomorrow_night" : "ace/theme/tomorrow");
+    document.getElementById("bar").style.background = isDark ? "#1d1f21" : "#ffffff";
+  }
+
+  function init(args, theme) {
+    ace.config.set("basePath", "https://cdn.jsdelivr.net/npm/ace-builds@1.45.2/src-min-noconflict/");
+    height = args.height || 430;
+    document.getElementById("editor").style.height = height + "px";
+    editor = ace.edit("editor", {
+      fontSize: "13.5px", tabSize: 4, useSoftTabs: true, showPrintMargin: false,
+      highlightActiveLine: true, wrap: false, scrollPastEnd: 0.3,
+      fontFamily: "'Source Code Pro', ui-monospace, SFMono-Regular, Menlo, monospace"
+    });
+    applyTheme(theme);
+    editor.commands.addCommand({ name: "hdlNewline", bindKey: { win: "Enter", mac: "Enter" },
+                                 exec: smartNewline });
+    editor.commands.addCommand({ name: "hdlFormat", bindKey: { win: "Ctrl-I", mac: "Ctrl-I|Cmd-I" },
+                                 exec: formatAll });
+    editor.commands.addCommand({ name: "hdlSend", bindKey: { win: "Ctrl-Enter", mac: "Cmd-Enter|Ctrl-Enter" },
+                                 exec: sendNow });
+    editor.on("change", sendSoon);
+    editor.on("blur", function () { document.getElementById("wrap").classList.remove("focus"); sendNow(); });
+    editor.on("focus", function () { document.getElementById("wrap").classList.add("focus"); });
+    editor.selection.on("changeCursor", function () {
+      var p = editor.getCursorPosition();
+      document.getElementById("pos").textContent = "Ln " + (p.row + 1) + ", Col " + (p.column + 1);
+    });
+    document.getElementById("fmt").addEventListener("click", function () { formatAll(editor); editor.focus(); });
+    setHeight();
+  }
+
+  function render(args, theme) {
+    if (typeof ace === "undefined") {
+      document.getElementById("wrap").style.display = "none";
+      document.getElementById("err").style.display = "block";
+      post("streamlit:setFrameHeight", { height: 60 });
+      return;
+    }
+    if (!editor) init(args, theme);
+    applyTheme(theme);
+    var newLang = (args.language || "verilog").toLowerCase() === "vhdl" ? "vhdl" : "verilog";
+    if (newLang !== lang || !editor.session.getMode().$id || editor.session.getMode().$id === "ace/mode/text") {
+      lang = newLang;
+      editor.session.setMode("ace/mode/" + lang);
+    }
+    if (args.rev !== rev) {               // new text from Python (example / upload / first load)
+      rev = args.rev;
+      editor.session.setValue(args.value || "");
+      editor.clearSelection();
+    }
+  }
+
+  window.addEventListener("message", function (ev) {
+    var d = ev.data;
+    if (!d || d.type !== "streamlit:render") return;
+    render(d.args || {}, d.theme);
+  });
+  post("streamlit:componentReady", { apiVersion: 1 });
+})();
+</script>
+</body>
+</html>

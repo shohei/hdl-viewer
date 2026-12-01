@@ -5,6 +5,8 @@ A Streamlit app that
 * **HDL → Schematic**: parses **Verilog** or **VHDL** and draws a gate-level schematic
   (IEC 60617-style symbols, buses, clock nets, registers, submodule instances), and
   translates the design to the other language (Verilog ⇄ VHDL).
+  The source editor has syntax highlighting, auto-indent on Enter and **Ctrl+I** to re-indent the
+  whole file; combinational modules also get a **timing chart** (all/random/custom input vectors).
 * **Schematic → HDL**: lets you draw a circuit on a canvas (ports, gates, arithmetic,
   comparators, MUX, constants, slices/concatenation, D flip-flops, submodules) and generates
   **both Verilog and VHDL**.
@@ -18,12 +20,14 @@ python3.12 -m venv .venv            # Python 3.10–3.13
 ```
 
 No Graphviz installation is needed — Streamlit renders the schematic in the browser.
+The code editor loads [Ace](https://ace.c9.io) from cdn.jsdelivr.net, so the browser needs
+internet access.
 
 ## Tests
 
 ```bash
 .venv/bin/pip install pytest
-PYTHONPATH=. .venv/bin/python -m pytest -q tests
+PYTHONPATH=. .venv/bin/python -m pytest -q tests   # the indenter test also needs node
 ```
 
 The tests include a small netlist simulator that checks that every example stays
@@ -41,6 +45,9 @@ behaviourally identical after Verilog → VHDL, VHDL → Verilog and HDL → can
 | `hdlviz/render.py` | netlist → Graphviz DOT schematic |
 | `hdlviz/codegen.py` | netlist → Verilog / VHDL-2008 |
 | `hdlviz/editor.py` | canvas components & wires ⇄ netlist |
+| `hdlviz/sim.py` | zero-delay simulation of combinational modules |
+| `hdlviz/wave.py` | timing chart (SVG) |
+| `hdl_editor/` | Ace-based code editor component; `frontend/hdl_indent.js` is the indenter |
 | `hdlviz/examples.py` | built-in examples |
 
 ## Limitations
