@@ -1,4 +1,4 @@
-"""HDL Schematic Studio — view Verilog/VHDL as schematics and draw schematics to get HDL."""
+"""HDL Schematic Studio — view Verilog/VHDL/HLS C++ as schematics and draw schematics to get HDL."""
 from __future__ import annotations
 
 import pandas as pd
@@ -11,7 +11,8 @@ from hdlviz import HDLError, detect_language, parse_hdl
 from hdlviz.codegen import to_verilog, to_vhdl
 from hdlviz.editor import (KIND_LABEL, PALETTE, PIN_HINT, default_name, from_module, in_pins,
                            node_markdown, out_pins, pin_matters, to_module)
-from hdlviz.examples import VERILOG, VERILOG_NOTES, VHDL, VHDL_NOTES
+from hdlviz.examples import HLS, HLS_NOTES, VERILOG, VERILOG_NOTES, VHDL, VHDL_NOTES
+from hdlviz.hls_codegen import to_hls
 from hdlviz.render import to_dot
 from hdlviz.sim import (clock_port, combinational_issue, exhaustive_vectors, flatten,
                         random_vectors, seq_random_vectors, sequential_issue, simulate,
@@ -29,19 +30,27 @@ div.block-container {padding-top: 2.2rem;}
 </style>
 """, unsafe_allow_html=True)
 
-EXAMPLES = {f"Verilog · {k}": v for k, v in VERILOG.items()}
-EXAMPLES.update({f"VHDL · {k}": v for k, v in VHDL.items()})
-NOTES = {f"Verilog · {k}": v for k, v in VERILOG_NOTES.items()}
-NOTES.update({f"VHDL · {k}": v for k, v in VHDL_NOTES.items()})
+# source languages: one tab each in the HDL -> Schematic view
+LANG_LABEL = {"Verilog": "Verilog", "VHDL": "VHDL", "HLS": "HLS C++ (Vivado HLS)"}
+LANG_OF_TAB = {v: k for k, v in LANG_LABEL.items()}
+EXAMPLES = {"Verilog": VERILOG, "VHDL": VHDL, "HLS": HLS}
+NOTES = {"Verilog": VERILOG_NOTES, "VHDL": VHDL_NOTES, "HLS": HLS_NOTES}
+UPLOAD_TYPES = {"Verilog": ["v", "sv", "vh"], "VHDL": ["vhd", "vhdl"],
+                "HLS": ["c", "cc", "cpp", "cxx", "h", "hh", "hpp"]}
+HLS_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp")
 SPLINES = {"Right angles (90°)": "ortho", "Curved": "spline", "Polyline": "polyline"}
 GATE_STYLES = {"Distinctive (ANSI/IEEE)": "ansi", "Rectangular (IEC)": "iec"}
 
 # ---------------------------------------------------------------- session state
 ss = st.session_state
-ss.setdefault("code", VERILOG["Full adder (gates)"])
-ss.setdefault("code_rev", 0)
-ss.setdefault("code_origin", "example")  # "example" or "upload": the notes only describe examples  # bumped whenever the editor text is replaced from Python
-ss.setdefault("example", "Verilog · Full adder (gates)")
+ss.setdefault("src_tab", LANG_LABEL["Verilog"])   # active source-language tab
+# per language: editor text, a revision bumped whenever the text is replaced from Python
+# (example / upload), and where the text came from (the notes only describe examples)
+ss.setdefault("codes", {lg: next(iter(ex.values())) for lg, ex in EXAMPLES.items()})
+ss.setdefault("revs", {lg: 0 for lg in EXAMPLES})
+ss.setdefault("origin", {lg: "example" for lg in EXAMPLES})
+for _lg, _ex in EXAMPLES.items():
+    ss.setdefault(f"example_{_lg}", next(iter(_ex)))
 ss.setdefault("comps", {})
 ss.setdefault("pins", {})
 ss.setdefault("nid", 0)
@@ -53,22 +62,35 @@ if "flow" not in ss:
     ss.flow = StreamlitFlowState([], [])
 
 
-def load_example():
-    ss.code = EXAMPLES[ss.example]
-    ss.code_rev += 1
-    ss.code_origin = "example"
+def set_code(lang: str, code: str, origin: str) -> None:
+    ss.codes[lang] = code
+    ss.revs[lang] += 1
+    ss.origin[lang] = origin
 
 
-def load_upload():
-    f = ss.get("upload")
+def load_example(lang: str):
+    set_code(lang, EXAMPLES[lang][ss[f"example_{lang}"]], "example")
+
+
+def load_upload(lang: str):
+    f = ss.get(f"upload_{lang}")
     if f is not None:
-        ss.code = f.getvalue().decode("utf-8", errors="replace")
-        ss.code_rev += 1
-        ss.code_origin = "upload"
+        code = f.getvalue().decode("utf-8", errors="replace")
+        target = lang_of(f.name)
+        set_code(target, code, "upload")
+        ss.src_tab = LANG_LABEL[target]   # a .vhd dropped on the Verilog tab opens the VHDL tab
+
+
+def move_code(src: str, dst: str):
+    set_code(dst, ss.codes[src], "upload")
+    ss.src_tab = LANG_LABEL[dst]
 
 
 def lang_of(name: str) -> str:
-    return "VHDL" if name.lower().endswith((".vhd", ".vhdl")) else "Verilog"
+    low = name.lower()
+    if low.endswith(HLS_EXT):
+        return "HLS"
+    return "VHDL" if low.endswith((".vhd", ".vhdl")) else "Verilog"
 
 
 # ---------------------------------------------------------------- timing chart
@@ -172,6 +194,43 @@ def timing_chart(m, modules):
         if seq:
             st.caption("Values just after each rising clock edge.")
         st.dataframe(pd.DataFrame(rows), width="stretch")
+
+
+# ---------------------------------------------------------------- high-level synthesis
+def hls_summary(m) -> str:
+    """What the HLS front-end made of the top function (Vivado HLS interface conventions)."""
+    names = {p.name for p in m.ports}
+    hs = "ap_start" in names
+    regs = [c for c in m.cells if c.type == "DFF"]
+    lines = [f"**Synthesized top function `{m.name}`** — latency 0: one call = one clock cycle, "
+             "loops fully unrolled, arrays completely partitioned, functions inlined."]
+    lines.append("* Block protocol: " + ("**ap_ctrl_hs** — `ap_start` enables the call; "
+                                         "`ap_done` = `ap_ready` = `ap_start`, `ap_idle` = 1."
+                                         if hs else "**ap_ctrl_none** (no handshake)."))
+    if regs:
+        bits = sum(m.width(next(iter(c.outputs.values()))) for c in regs)
+        lines.append(f"* {len(regs)} register(s) ({bits} bits) from `static` variables, clocked by "
+                     "`ap_clk`; `ap_rst` (synchronous, active high) loads their initial values.")
+    vld = [p.name for p in m.ports if p.name.endswith("_ap_vld")]
+    if vld:
+        lines.append("* Output valid strobes (ap_vld / ap_ovld): " + ", ".join(f"`{v}`" for v in vld))
+    if "ap_return" in names:
+        lines.append("* The return value is the `ap_return` port.")
+    return "\n".join(lines)
+
+
+def hls_tab(m, modules, key: str) -> None:
+    try:
+        code = to_hls(m, modules)
+    except Exception as exc:  # unsupported construct: keep the page alive
+        st.warning(f"Could not generate HLS C++: {exc}")
+        return
+    st.caption("A cycle-accurate Vivado HLS model: one call of the function = one clock cycle. "
+               "The clock becomes `ap_clk`, registers become `static` variables (initialised with "
+               "their reset value) and `ap_ctrl_none` / `ap_none` keep the original port names. "
+               "Submodules are flattened into one function.")
+    st.code(code, language="cpp")
+    st.download_button("⬇️ Download .cpp", code, file_name=f"{m.name}.cpp", key=key)
 
 
 # ---------------------------------------------------------------- canvas helpers
@@ -380,8 +439,9 @@ def comp_form(kind: str, cur: dict, key: str) -> dict:
 
 # ================================================================== layout
 st.title("🔌 HDL Schematic Studio")
-st.caption("Visualize **Verilog** or **VHDL** as a gate-level schematic — or draw a schematic "
-           "and get Verilog and VHDL back.")
+st.caption("Visualize **Verilog**, **VHDL** or **Vivado HLS C++** as a gate-level schematic, "
+           "translate between them (high-level synthesis C++ → RTL and RTL → HLS C++) — or draw a "
+           "schematic and get the code back.")
 
 tab_view, tab_draw, tab_help = st.tabs(["📄 HDL → Schematic", "✏️ Schematic → HDL", "❓ Help"])
 
@@ -389,27 +449,38 @@ tab_view, tab_draw, tab_help = st.tabs(["📄 HDL → Schematic", "✏️ Schema
 with tab_view:
     left, right = st.columns([0.42, 0.58], gap="large")
     with left:
-        c1, c2 = st.columns([0.55, 0.45])
-        c1.selectbox("Example", list(EXAMPLES), key="example", on_change=load_example)
-        lang_choice = c2.selectbox("Language", ["Auto-detect", "Verilog", "VHDL"], key="lang")
-        st.file_uploader("…or upload a file", type=["v", "sv", "vh", "vhd", "vhdl"],
-                         key="upload", on_change=load_upload)
-        note = NOTES.get(ss.example)
-        if note and ss.code_origin == "example":
-            with st.container(border=True):
-                st.markdown(f"📝 **About this example**\n\n{note}")
-                if ss.code != EXAMPLES[ss.example]:
-                    n1, n2 = st.columns([0.68, 0.32], vertical_alignment="center")
-                    n1.caption("You have edited the code — this describes the original example.")
-                    n2.button("↺ Restore original", on_click=load_example, key="restore_example")
-        st.markdown("**HDL source**", help="The schematic updates shortly after you stop typing, "
-                    "when you click outside the editor, or on Ctrl/Cmd+Enter.")
-        hl = detect_language(ss.code) if lang_choice == "Auto-detect" else lang_choice
-        edited = hdl_editor(ss.code, ss.code_rev, language=hl, height=430, key="hdl_editor")
-        if edited is not None and edited != ss.code:
-            ss.code = edited
-    code = ss.code
-    language = detect_language(code) if lang_choice == "Auto-detect" else lang_choice
+        src_tabs = st.tabs(list(LANG_LABEL.values()), key="src_tab", on_change="rerun")
+        language = LANG_OF_TAB.get(ss.src_tab, "Verilog")
+        with src_tabs[list(LANG_LABEL).index(language)]:
+            lg = language
+            c1, c2 = st.columns([0.55, 0.45], vertical_alignment="bottom")
+            c1.selectbox("Example", list(EXAMPLES[lg]), key=f"example_{lg}",
+                         on_change=load_example, args=(lg,))
+            c2.file_uploader("…or upload a file", type=sum(UPLOAD_TYPES.values(), []),
+                             key=f"upload_{lg}", on_change=load_upload, args=(lg,))
+            note = NOTES[lg].get(ss[f"example_{lg}"])
+            if note and ss.origin[lg] == "example":
+                with st.container(border=True):
+                    st.markdown(f"📝 **About this example**\n\n{note}")
+                    if ss.codes[lg] != EXAMPLES[lg][ss[f"example_{lg}"]]:
+                        n1, n2 = st.columns([0.68, 0.32], vertical_alignment="center")
+                        n1.caption("You have edited the code — this describes the original example.")
+                        n2.button("↺ Restore original", on_click=load_example, args=(lg,),
+                                  key=f"restore_example_{lg}")
+            st.markdown(f"**{LANG_LABEL[lg]} source**",
+                        help="The schematic updates shortly after you stop typing, when you click "
+                             "outside the editor, or on Ctrl/Cmd+Enter. Each tab keeps its own code.")
+            edited = hdl_editor(ss.codes[lg], ss.revs[lg], language=lg, height=430,
+                                key=f"hdl_editor_{lg}")
+            if edited is not None and edited != ss.codes[lg]:
+                ss.codes[lg] = edited
+            looks = detect_language(ss.codes[lg])
+            if looks != lg and ss.codes[lg].strip():
+                h1, h2 = st.columns([0.62, 0.38], vertical_alignment="center")
+                h1.caption(f"⚠️ This looks like **{LANG_LABEL[looks]}** code.")
+                h2.button(f"Move to the {LANG_LABEL[looks].split(' ')[0]} tab", on_click=move_code,
+                          args=(lg, looks), key=f"move_{lg}")
+    code = ss.codes[language]
     modules = []
     error = None
     try:
@@ -421,11 +492,11 @@ with tab_view:
 
     with right:
         if error:
-            st.error(f"**Could not parse the {language} source.**\n\n{error}")
+            st.error(f"**Could not parse the {LANG_LABEL[language]} source.**\n\n{error}")
         elif modules:
             names = [m.name for m in modules]
-            top = st.selectbox(f"Module to display  ·  detected language: **{language}**", names,
-                               index=len(names) - 1, key="view_module")
+            top = st.selectbox(f"Module to display  ·  language: **{LANG_LABEL[language]}**", names,
+                               index=len(names) - 1, key=f"view_module_{language}")
             m = next(x for x in modules if x.name == top)
             with st.popover("⚙️ View options"):
                 rankdir = "LR" if st.radio("Direction", ["Left → right", "Top → bottom"],
@@ -450,6 +521,8 @@ with tab_view:
             k4.metric("Instances", sum(1 for c in m.cells if c.type == "INST"))
             for w in m.warnings:
                 st.warning(w, icon="⚠️")
+            if language == "HLS":
+                st.info(hls_summary(m), icon="🧩")
             if st.button("✏️ Open this module in the schematic editor", type="primary",
                          on_click=load_into_editor, args=(m,)):
                 st.success("Loaded into the **Schematic → HDL** tab.")
@@ -460,9 +533,11 @@ with tab_view:
     if modules and not error:
         st.divider()
         st.subheader("Translated code")
-        st.markdown('<span class="small-note">Generated from the parsed netlist. Useful for '
-                    'Verilog ⇄ VHDL translation.</span>', unsafe_allow_html=True)
-        tv, th, tn, td = st.tabs(["Verilog", "VHDL", "Netlist", "Graphviz DOT"])
+        st.markdown('<span class="small-note">Generated from the parsed netlist: Verilog ⇄ VHDL '
+                    'translation, RTL from HLS C++ (high-level synthesis) and Vivado HLS C++ from '
+                    'RTL.</span>', unsafe_allow_html=True)
+        tv, th, tc, tn, td = st.tabs(["Verilog", "VHDL", "HLS C++ (Vivado HLS)", "Netlist",
+                                      "Graphviz DOT"])
         with tv:
             v_code = to_verilog(modules)
             st.code(v_code, language="verilog")
@@ -471,8 +546,11 @@ with tab_view:
             h_code = to_vhdl(modules)
             st.code(h_code, language="vhdl")
             st.download_button("⬇️ Download .vhd", h_code, file_name=f"{modules[-1].name}.vhd")
+        with tc:
+            hls_tab(next(x for x in modules if x.name == ss.get(f"view_module_{language}", modules[-1].name)),
+                    modules, "dl_hls_view")
         with tn:
-            m = next(x for x in modules if x.name == ss.get("view_module", modules[-1].name))
+            m = next(x for x in modules if x.name == ss.get(f"view_module_{language}", modules[-1].name))
             rows = [{"cell": c.name, "type": c.type,
                      "inputs": ", ".join(f"{k}={v}" for k, v in c.inputs.items()),
                      "outputs": ", ".join(f"{k}={v}" for k, v in c.outputs.items()),
@@ -620,7 +698,8 @@ with tab_draw:
         mod.params = dict(ss.ed_params)
         for w in mod.warnings:
             st.warning(w, icon="⚠️")
-        gv, gh, gp = st.tabs(["Verilog", "VHDL", "Clean schematic preview"])
+        gv, gh, gc, gp = st.tabs(["Verilog", "VHDL", "HLS C++ (Vivado HLS)",
+                                  "Clean schematic preview"])
         try:
             v_code = to_verilog(mod)
             h_code = to_vhdl(mod)
@@ -633,6 +712,8 @@ with tab_draw:
         with gh:
             st.code(h_code, language="vhdl")
             st.download_button("⬇️ Download .vhd", h_code, file_name=f"{mod.name}.vhd", key="dl_eh")
+        with gc:
+            hls_tab(mod, [mod], "dl_hls_draw")
         with gp:
             ed_ortho = SPLINES.get(ss.get("v_spl"), "ortho") == "ortho"
             zoomable_graphviz(to_dot(mod, splines="polyline" if ed_ortho else "spline",
@@ -647,6 +728,8 @@ with tab_help:
   (`.vhd`) and draws a gate-level schematic using IEC-style symbols
   (`&` AND, `≥1` OR, `=1` XOR, a small circle `○` marks an inverted output).
   It also translates the design to the other language (Verilog ⇄ VHDL).
+* **High-level synthesis:** it also reads **Vivado HLS C++** (`ap_int.h`) and synthesizes it into
+  RTL (Verilog / VHDL and a schematic), and turns any RTL design into Vivado HLS C++.
 * **Schematic → HDL** lets you draw a circuit with ports, gates, arithmetic, multiplexers,
   flip-flops and submodule instances and generates **both Verilog and VHDL**.
 
@@ -705,6 +788,42 @@ gate primitives (`and`, `or`, `xor`, `nand`, `nor`, `xnor`, `not`, `buf`), modul
 
 **Not supported (skipped with a warning):** loops, `generate`, functions/tasks, memories, latches
 are flagged.
+
+### High-level synthesis (Xilinx Vivado HLS)
+**HLS C++ → Verilog / VHDL.** Write a C++ function the way you would for Vivado HLS in the
+**HLS C++ (Vivado HLS)** tab (next to the *Verilog* and *VHDL* tabs above the editor; each tab
+keeps its own code). The generated Verilog / VHDL is under *Translated code* below the schematic.
+The top function is the one with `#pragma HLS INTERFACE` (or `#pragma HLS TOP`), else the last
+function that no other function calls.
+
+| C++ | Hardware (Vivado HLS conventions) |
+|---|---|
+| scalar argument | input port |
+| pointer / reference argument, written | output port + `x_ap_vld` (**ap_vld**, default) or plain (**ap_none**) |
+| pointer read and written | `x_i`, `x_o`, `x_o_ap_vld` (**ap_ovld**) |
+| return value | `ap_return` |
+| block protocol **ap_ctrl_hs** (default) | `ap_start`, `ap_done`, `ap_idle`, `ap_ready` |
+| `#pragma HLS INTERFACE ap_ctrl_none port=return` | no handshake ports |
+| `static` variable / non-const global | register on `ap_clk`, loaded with its initial value by `ap_rst` (sync, active high) |
+| `if`, `switch`, `?:` | multiplexers |
+| `for` / `while` loop | fully unrolled (the trip count must be a compile-time constant or bounded by a variable's width) |
+| array | completely partitioned (registers / constants); variable indexes become MUXes |
+| function call | inlined |
+
+Supported: `ap_uint<N>`, `ap_int<N>`, `bool`, C integer and `<stdint.h>` types, `typedef`, `using`,
+`enum`, `#define`, `const` tables, `x[i]`, `x.range(h, l)`, `x(h, l)`, `(a, b)` concatenation,
+`and_reduce()` / `or_reduce()` / `xor_reduce()`, `break` / `continue` / early `return`.
+Arithmetic follows `ap_int` widths (`a + b` grows by one bit, `a << n` keeps the width of `a`).
+The schedule has **latency 0** — one call is one clock cycle; `PIPELINE`, `UNROLL`,
+`ARRAY_PARTITION`, `LATENCY`, `INLINE` pragmas are accepted (loops and arrays are always unrolled
+/ partitioned). Not supported: floating point / `ap_fixed`, `hls::stream`, array arguments
+(memory interfaces, AXI), recursion; signed values are treated as unsigned.
+
+**Verilog / VHDL → HLS C++.** The *HLS C++ (Vivado HLS)* tab turns the netlist into a
+cycle-accurate C++ model: one function call = one clock cycle, the clock becomes `ap_clk`,
+registers become `static ap_uint<N>` variables (next values are computed first and committed
+together), submodules are flattened, and `ap_ctrl_none` / `ap_none` pragmas keep the original port
+names. Asynchronous resets are modelled as synchronous (a note says so).
 
 ### Drawing tips
 * Add components from the left panel. Each gets a unique name used in the generated code.

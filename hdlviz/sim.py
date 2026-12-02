@@ -225,7 +225,8 @@ def seq_random_vectors(m: Module, modules: dict[str, Module], n: int, seed: int 
             low = p.name.lower()
             if p.name in rst:
                 v[p.name] = rst[p.name] if i < 1 else 1 - rst[p.name]
-            elif p.width == 1 and (low.startswith("en") or low.endswith(("_en", "enable"))):
+            elif p.width == 1 and (low.startswith("en") or low.endswith(("_en", "enable", "_start"))
+                                   or low == "ap_start"):
                 v[p.name] = int(rnd.random() < 0.85)
             elif p.width == 1 and ("load" in low or low.startswith("ld")):
                 v[p.name] = int(rnd.random() < 0.15)

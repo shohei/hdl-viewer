@@ -6,11 +6,13 @@ import pytest
 from hdlviz import HDLError, detect_language, parse_hdl
 from hdlviz.codegen import to_verilog, to_vhdl
 from hdlviz.editor import from_module, to_module
-from hdlviz.examples import VERILOG, VHDL
+from hdlviz.examples import HLS, VERILOG, VHDL
+from hdlviz.hls_codegen import to_hls
 from hdlviz.ir import Module
 from hdlviz.render import to_dot
 
-ALL = [("Verilog", k, v) for k, v in VERILOG.items()] + [("VHDL", k, v) for k, v in VHDL.items()]
+ALL = ([("Verilog", k, v) for k, v in VERILOG.items()] + [("VHDL", k, v) for k, v in VHDL.items()]
+       + [("HLS", k, v) for k, v in HLS.items()])
 
 
 # ------------------------------------------------------------------ simulator
@@ -301,7 +303,11 @@ def test_js_indenter_keeps_examples_and_formats(tmp_path):
     if not node:
         pytest.skip("node is not installed")
     js = Path(__file__).resolve().parents[1] / "hdl_editor" / "frontend" / "hdl_indent.js"
-    cases = [["verilog" if lang == "Verilog" else "vhdl", src] for lang, _, src in ALL]
+    cases = [[{"Verilog": "verilog", "VHDL": "vhdl", "HLS": "hls"}[lang], src] for lang, _, src in ALL]
+    cases.append(["hls", to_hls(*(lambda ms: (ms[-1], ms))(parse_hdl(VERILOG["Ripple-carry adder (hierarchy)"])))])
+    cases.append(["hls", "#include <x>\nint f(int a,\nint b) {\n#pragma HLS INLINE\nint s = 0;\n"
+                         "for (int i = 0; i < 4; i++)\nif (a)\ns++;\nelse\ns--;\nswitch (a) {\n"
+                         "case 1:\ns = 2;\nbreak;\ndefault: {\ns = 3;\n}\n}\nreturn s;\n}"])
     cases.append(["verilog", "module m;\nalways @(*)\nif (a)\nif (b)\ny = 1;\nelse\ny = 2;\n"
                              "else\ny = 3;\nendmodule"])
     script = tmp_path / "t.js"
@@ -312,8 +318,12 @@ def test_js_indenter_keeps_examples_and_formats(tmp_path):
     data.write_text(json.dumps(cases))
     out = json.loads(subprocess.run([node, str(script), str(js), str(data)], capture_output=True,
                                     text=True, check=True).stdout)
-    for (_, src), got in zip(cases[:-1], out[:-1]):
+    for (_, src), got in zip(cases[:-2], out[:-2]):
         assert got == src  # formatting well-indented code changes nothing
+    assert out[-2] == ("#include <x>\nint f(int a,\nint b) {\n#pragma HLS INLINE\n    int s = 0;\n"
+                       "    for (int i = 0; i < 4; i++)\n        if (a)\n            s++;\n"
+                       "        else\n            s--;\n    switch (a) {\n    case 1:\n        s = 2;\n"
+                       "        break;\n    default: {\n        s = 3;\n    }\n    }\n    return s;\n}")
     assert out[-1] == ("module m;\n    always @(*)\n        if (a)\n            if (b)\n"
                        "                y = 1;\n            else\n                y = 2;\n"
                        "        else\n            y = 3;\nendmodule")
@@ -378,9 +388,10 @@ def test_seq_hierarchical_edge_detector():
 
 
 def test_every_example_has_a_note():
-    from hdlviz.examples import VERILOG_NOTES, VHDL_NOTES
+    from hdlviz.examples import HLS_NOTES, VERILOG_NOTES, VHDL_NOTES
     assert set(VERILOG_NOTES) == set(VERILOG) and set(VHDL_NOTES) == set(VHDL)
-    assert all(len(n) > 80 for n in [*VERILOG_NOTES.values(), *VHDL_NOTES.values()])
+    assert set(HLS_NOTES) == set(HLS)
+    assert all(len(n) > 80 for n in [*VERILOG_NOTES.values(), *VHDL_NOTES.values(), *HLS_NOTES.values()])
 
 
 def test_ansi_gate_placeholders():
@@ -389,3 +400,92 @@ def test_ansi_gate_placeholders():
     assert ansi.count('id="hdlgate~') == 5 and 'id="hdlgate~XOR~2~12~g1"' in ansi
     assert "hdlgate" not in to_dot(m)                            # default: rectangular IEC
     assert "hdlgate" not in to_dot(m, gate_style="ansi", rankdir="TB")  # shapes need LR
+
+
+# ------------------------------------------------------------------ high-level synthesis (Vivado HLS)
+@pytest.mark.parametrize("lang,name,src", ALL, ids=[f"{a}:{b}" for a, b, _ in ALL])
+def test_hls_generation_is_equivalent(lang, name, src):
+    """HDL -> Vivado HLS C++ -> netlist gives the same outputs cycle by cycle."""
+    mods = parse_hdl(src)
+    top = mods[-1]
+    cpp = to_hls(top, mods)
+    assert detect_language(cpp) == "HLS"
+    m2 = parse_hdl(cpp, "HLS")[0]
+    assert not m2.warnings, m2.warnings
+    ref = simulate(sim_flat(top, mods), random_vectors(top))
+    vecs = random_vectors(top)
+    if lang == "VHDL":   # VHDL names come back lowercase from the VHDL parser already
+        pass
+    got = simulate(m2, vecs)
+    assert ref == [{k: v for k, v in g.items() if k in r} for r, g in zip(ref, got)], cpp
+
+
+def sim_flat(m, mods):
+    from hdlviz.sim import flatten
+    return flatten(m, {x.name: x for x in mods})
+
+
+def _hls(src):
+    m = parse_hdl(src, "HLS")[0]
+    return m, {p.name: (p.direction, p.width) for p in m.ports}
+
+
+def test_hls_interfaces():
+    m, ports = _hls(HLS["Counter (static, ap_ctrl_hs)"])
+    assert [p.name for p in m.ports] == ["ap_clk", "ap_rst", "ap_start", "ap_done", "ap_idle",
+                                          "ap_ready", "en", "count"]
+    dff = next(c for c in m.cells if c.type == "DFF")
+    assert dff.inputs["CLK"] == "ap_clk" and dff.inputs["RST"] == "ap_rst"
+    assert dff.inputs["EN"] == "ap_start" and dff.params["reset"] == "sync"
+    _, ports = _hls(HLS["FIR filter (shift register, ap_vld)"])
+    assert ports["y"] == ("output", 12) and ports["y_ap_vld"] == ("output", 1)
+    _, ports = _hls(HLS["Adder (combinational, ap_return)"])
+    assert ports == {"a": ("input", 8), "b": ("input", 8), "ap_return": ("output", 9)}
+    # read + written pointer: x_i / x_o / x_o_ap_vld (ap_ovld)
+    _, ports = _hls("void f(ap_uint<4> *x) { *x = *x + 1; }")
+    assert set(ports) == {"ap_start", "ap_done", "ap_idle", "ap_ready", "x_i", "x_o", "x_o_ap_vld"}
+
+
+def test_hls_fir_impulse_response():
+    m, _ = _hls(HLS["FIR filter (shift register, ap_vld)"])
+    tr = simulate(m, [{"x": 1}] + [{"x": 0}] * 5)
+    assert [t["y"] for t in tr] == [1, 3, 3, 1, 0, 0]
+
+
+def test_hls_popcount_and_early_return():
+    m, _ = _hls(HLS["Population count (unrolled loop)"])
+    vecs = [{"x": v} for v in range(256)]
+    assert [t["ap_return"] for t in simulate(m, vecs)] == [bin(v).count("1") for v in range(256)]
+    m, _ = _hls("""ap_uint<4> first_one(ap_uint<8> x) {
+    #pragma HLS INTERFACE ap_ctrl_none port=return
+        for (int i = 0; i < 8; i++)
+            if (x[i]) return i;
+        return 8;
+    }""")
+    want = [(v & -v).bit_length() - 1 if v else 8 for v in range(256)]
+    assert [t["ap_return"] for t in simulate(m, vecs)] == want
+
+
+def test_hls_ap_int_semantics():
+    m, _ = _hls("""void f(ap_uint<4> a, ap_uint<4> b, ap_uint<8> *d, ap_uint<16> *s, ap_uint<8> *n) {
+    #pragma HLS INTERFACE ap_ctrl_none port=return
+        *d = a - b;            // signed result: sign-extended
+        *s = a << 2;           // shift keeps the width of a
+        *n = ~a;               // 4-bit complement, zero-extended
+    }""")
+    t = simulate(m, [{"a": 3, "b": 9}])[0]
+    assert (t["d"], t["s"], t["n"]) == (250, 12, 12)
+
+
+def test_hls_errors():
+    # a bound that depends on an input unrolls up to the input's maximum value
+    m, _ = _hls("ap_uint<8> f(ap_uint<3> n) { ap_uint<8> s = 0; for (int i = 0; i < n; i++) s += i; return s; }")
+    assert [t["ap_return"] for t in simulate(m, [{"n": v} for v in range(8)])] == \
+        [v * (v - 1) // 2 for v in range(8)]
+    with pytest.raises(HDLError, match="compile-time constant"):   # never terminates
+        parse_hdl("void f(ap_uint<4> n, ap_uint<8> *y) { ap_uint<8> s = 0; "
+                  "while (n != 0) s += 1; *y = s; }", "HLS")
+    with pytest.raises(HDLError, match="not supported"):
+        parse_hdl("float f(float a) { return a; }", "HLS")
+    with pytest.raises(HDLError, match="line 2"):
+        parse_hdl("void f(ap_uint<4> a, ap_uint<4> *y) {\n *y = a +; }", "HLS")

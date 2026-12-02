@@ -468,3 +468,144 @@ VHDL_NOTES = {
         "**Look at:** the enumeration is encoded as 0, 1, 2, 3 in the 2-bit `state` register "
         "shown in the timing chart."),
 }
+
+# Vivado HLS C++ (high-level synthesis) examples.
+HLS = {
+    "Adder (combinational, ap_return)": """#include "ap_int.h"
+
+// 8-bit adder with carry. The return value becomes the 'ap_return' port.
+// ap_ctrl_none removes the block-level handshake (ap_start/ap_done/...).
+ap_uint<9> adder(ap_uint<8> a, ap_uint<8> b) {
+#pragma HLS INTERFACE ap_ctrl_none port=return
+    return a + b;
+}
+""",
+    "Tiny ALU (switch)": """#include "ap_int.h"
+
+typedef ap_uint<4> data_t;
+
+void alu(data_t a, data_t b, ap_uint<2> op, data_t *y, bool *zero) {
+#pragma HLS INTERFACE ap_ctrl_none port=return
+#pragma HLS INTERFACE ap_none port=y
+#pragma HLS INTERFACE ap_none port=zero
+    data_t r;
+    switch (op) {
+    case 0:  r = a + b; break;
+    case 1:  r = a - b; break;
+    case 2:  r = a & b; break;
+    default: r = a | b; break;
+    }
+    *y = r;
+    *zero = (r == 0);
+}
+""",
+    "Population count (unrolled loop)": """#include "ap_int.h"
+
+// Counts the 1 bits of x. The loop has a constant trip count and is fully unrolled
+// into a chain of adders.
+ap_uint<4> popcount(ap_uint<8> x) {
+#pragma HLS INTERFACE ap_ctrl_none port=return
+    ap_uint<4> n = 0;
+    for (int i = 0; i < 8; i++) {
+#pragma HLS UNROLL
+        n += x[i];
+    }
+    return n;
+}
+""",
+    "Counter (static, ap_ctrl_hs)": """#include "ap_int.h"
+
+// A static variable keeps its value between calls -> a register on ap_clk.
+// The default block protocol ap_ctrl_hs adds ap_start / ap_done / ap_idle / ap_ready:
+// the counter only advances in cycles where ap_start = 1.
+void counter(bool en, ap_uint<4> *count) {
+#pragma HLS INTERFACE ap_none port=count
+    static ap_uint<4> cnt = 0;
+    if (en)
+        cnt++;
+    *count = cnt;
+}
+""",
+    "FIR filter (shift register, ap_vld)": """#include "ap_int.h"
+
+#define N 4
+const ap_uint<4> coef[N] = {1, 3, 3, 1};
+
+// 4-tap FIR filter y = x[n] + 3 x[n-1] + 3 x[n-2] + x[n-3].
+// The static array is completely partitioned into registers; the loop is unrolled.
+void fir(ap_uint<8> x, ap_uint<12> *y) {
+#pragma HLS INTERFACE ap_ctrl_none port=return
+#pragma HLS INTERFACE ap_vld port=y
+#pragma HLS PIPELINE II=1
+    static ap_uint<8> shift_reg[N];
+#pragma HLS ARRAY_PARTITION variable=shift_reg complete
+    ap_uint<12> acc = x * coef[0];
+    for (int i = N - 1; i > 0; i--) {
+        shift_reg[i] = shift_reg[i - 1];
+        acc += shift_reg[i] * coef[i];
+    }
+    shift_reg[0] = x;
+    *y = acc;
+}
+""",
+    "Sequence detector FSM (enum)": """#include "ap_int.h"
+
+// Moore FSM: 'found' is 1 while the last three inputs were 1, 0, 1.
+enum state_t { IDLE, GOT1, GOT10, FOUND };
+
+void seq_detect(bool din, bool *found) {
+#pragma HLS INTERFACE ap_ctrl_none port=return
+#pragma HLS INTERFACE ap_none port=found
+    static state_t state = IDLE;
+    *found = (state == FOUND);
+    switch (state) {
+    case IDLE:  state = din ? GOT1 : IDLE;   break;
+    case GOT1:  state = din ? GOT1 : GOT10;  break;
+    case GOT10: state = din ? FOUND : IDLE;  break;
+    default:    state = din ? GOT1 : GOT10;  break;
+    }
+}
+""",
+}
+
+HLS_NOTES = {
+    "Adder (combinational, ap_return)": (
+        "The simplest **Vivado HLS** function: `a + b` on two `ap_uint<8>` values. The 9-bit "
+        "return type keeps the carry and becomes the **`ap_return`** output port. "
+        "`#pragma HLS INTERFACE ap_ctrl_none port=return` removes the handshake ports, so the "
+        "result is purely combinational.\n\n"
+        "**Look at:** the *Translated code* tabs show the generated Verilog / VHDL module "
+        "with ports `a`, `b`, `ap_return`."),
+    "Tiny ALU (switch)": (
+        "A 4-bit ALU in C++: a `switch` on `op` chooses add, subtract, AND or OR. Pointer "
+        "arguments `*y`, `*zero` are **outputs**; `ap_none` gives plain wires without an "
+        "`_ap_vld` strobe.\n\n"
+        "**Look at:** the `switch` becomes comparators and a MUX chain, just like the Verilog "
+        "`case` version."),
+    "Population count (unrolled loop)": (
+        "Counts the 1 bits of an 8-bit value. The `for` loop has a constant trip count, so "
+        "HLS **unrolls** it completely: eight additions of `x[i]` (bit select).\n\n"
+        "**Look at:** the schematic is a chain of adders; *All combinations* in the timing "
+        "chart lists every popcount from 0 to 8."),
+    "Counter (static, ap_ctrl_hs)": (
+        "A `static` variable keeps its value from one call to the next, so it becomes a "
+        "**register** clocked by `ap_clk` and reset by `ap_rst`. With the default block "
+        "protocol **`ap_ctrl_hs`** the module gets `ap_start`, `ap_done`, `ap_idle`, "
+        "`ap_ready`; one call = one clock cycle in which `ap_start` = 1.\n\n"
+        "**Look at:** the register's `EN` pin is driven by `ap_start`; `count` shows the "
+        "incremented value in the same cycle (it is computed from the register output)."),
+    "FIR filter (shift register, ap_vld)": (
+        "A 4-tap FIR filter: the `static` array `shift_reg` is **completely partitioned** into "
+        "three 8-bit registers, the `const` array `coef` becomes constants and the loop is "
+        "unrolled into multiply-accumulate logic. The output pointer uses the **`ap_vld`** "
+        "protocol, adding the strobe `y_ap_vld`.\n\n"
+        "**Look at:** the chain of registers in the schematic; a single 1 on `x` gives the "
+        "impulse response 1, 3, 3, 1 on `y`."),
+    "Sequence detector FSM (enum)": (
+        "The 1-0-1 sequence detector written in C++: an `enum` for the states, a `static` "
+        "state variable (a 2-bit register) and a `switch` for the transitions. `found` is "
+        "computed from the current state before the `switch` updates it, so it is a **Moore** "
+        "output.\n\n"
+        "**Look at:** compare the generated Verilog with the hand-written Verilog FSM example "
+        "— `ap_clk` / `ap_rst` replace `clk` / `rst`."),
+}

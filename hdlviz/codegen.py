@@ -317,10 +317,10 @@ class VHDLGen(_Base):
             return f"to_unsigned({cv}, {W})"
         s = self.e(net)
         w = self.w(net)
-        if w == 1:
-            base = f"unsigned'(0 => {s})"
-        else:
-            base = f"unsigned({s})"
+        if w == 1:  # zero-extend a std_logic by concatenation
+            base = f"unsigned(std_logic_vector(to_unsigned(0, {max(W - 1, 1)})) & {s})"
+            return base if W == max(W - 1, 1) + 1 else f"resize({base}, {W})"
+        base = f"unsigned({s})"
         return base if w == W else f"resize({base}, {W})"
 
     def cell_expr(self, c: Cell) -> tuple[str, bool]:

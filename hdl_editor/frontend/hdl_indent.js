@@ -72,6 +72,7 @@
   }
 
   function computeIndents(lines, lang, opts) {
+    if (isC(lang)) return computeIndentsC(lines, opts);
     opts = opts || {};
     var unit = opts.unit || 4;
     var preserve = opts.preserve !== false;
@@ -242,6 +243,107 @@
     else next = base() + ctl * unit;
     return { indents: out, next: next };
   }
+
+
+  /* ---------------------------------------------------------------- C / C++ (Vivado HLS) */
+  var C_CONTROL = /^(\}\s*)?(if|for|while|else(\s+if)?|do)\b/;
+
+  function computeIndentsC(lines, opts) {
+    opts = opts || {};
+    var unit = opts.unit || 4;
+    var preserve = opts.preserve !== false;
+    var stack = [];          // {kind: "{", content, sw} | {kind: "(", col}
+    var pending = 0;         // bodies of if/for/while/else without braces
+    var ifs = [];            // indentation of open "if" headers (for a following "else")
+    var header = false;      // a control header whose parentheses are still open
+    var swNext = false;      // the next "{" opens a switch body
+    var stmt = null;         // first line of a statement spanning several lines
+    var stmtStart = 0;       // its indentation (a "{" opens one level deeper than this)
+    var st = { inBlock: false };
+    var out = [];
+
+    function top() { return stack.length ? stack[stack.length - 1] : null; }
+    function base() {
+      for (var k = stack.length - 1; k >= 0; k--) if (stack[k].kind === "{") return stack[k].content;
+      return 0;
+    }
+    function inParen() { var t = top(); return t && t.kind === "("; }
+
+    for (var i = 0; i < lines.length; i++) {
+      var raw = lines[i];
+      var wasBlock = st.inBlock;
+      var code = codeOf(raw, "verilog", st).replace(/'(\\.|[^'\\])'/g, "''").trim();
+      if (wasBlock) { out.push(leading(raw)); continue; }
+      if (!code) {
+        out.push(inParen() ? top().col : base() + pending * unit);
+        continue;
+      }
+      if (code[0] === "#") { out.push(0); continue; }   // preprocessor / #pragma HLS at column 0
+      var ind;
+      if (inParen()) {
+        var p = top();
+        ind = preserve && stmt ? stmt.now + (leading(raw) - stmt.orig) : (code[0] === ")" ? p.col - 1 : p.col);
+      } else {
+        var lvl = base();
+        if (code[0] === "}") {
+          ind = Math.max(0, lvl - unit);
+          pending = 0;
+        } else if (/^(case\b|default\s*:)/.test(code) && top() && top().sw) {
+          ind = Math.max(0, lvl - unit);
+          pending = 0;
+        } else if (/^else\b/.test(code)) {
+          ind = ifs.length ? ifs.pop() : lvl + pending * unit;
+          pending = Math.max(0, (ind - lvl) / unit);
+        } else if (code[0] === "{") {
+          ind = lvl + Math.max(0, pending - 1) * unit;
+        } else {
+          ind = lvl + pending * unit;
+        }
+        stmt = { orig: leading(raw), now: ind };
+        stmtStart = ind;
+      }
+      out.push(ind);
+
+      var inParenAtStart = inParen();
+      var isHeader = !inParen() && C_CONTROL.test(code);
+      if (isHeader && /^(\}\s*)?if\b/.test(code)) ifs.push(ind);
+      if (!inParen() && /^switch\b/.test(code)) swNext = true;
+      var pendBefore = pending;
+      for (var j = 0; j < code.length; j++) {
+        var ch = code[j];
+        if (ch === "{") {
+          stack.push({ kind: "{", content: (inParenAtStart ? stmtStart : ind) + unit, sw: swNext });
+          swNext = false;
+          pending = 0;
+          header = false;
+        } else if (ch === "}") {
+          while (stack.length && top().kind !== "{") stack.pop();
+          stack.pop();
+          pending = 0;
+          if (j === 0 && !/^\}\s*else\b/.test(code)) ifs = ifs.filter(function (x) { return x < base(); });
+        } else if (ch === "(") {
+          stack.push({ kind: "(", col: ind + j + 1 });
+        } else if (ch === ")") {
+          if (inParen()) stack.pop();
+        } else if (ch === ";" && !inParen()) {
+          pending = 0;
+          header = false;
+        }
+      }
+      if (isHeader) header = true;
+      if (header && !inParen()) {
+        var last = code[code.length - 1];
+        if (last !== "{" && last !== ";" && last !== "}") pending = pendBefore + 1;
+        header = false;
+      }
+    }
+    var next;
+    if (inParen()) next = top().col;
+    else next = base() + pending * unit;
+    return { indents: out, next: next };
+  }
+
+  function isC(lang) { return /^(cpp|c|c_cpp|hls)$/i.test(lang || ""); }
 
   /* Re-indent a whole document.  Returns the new text. */
   function formatCode(text, lang, opts) {

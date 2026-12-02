@@ -59,8 +59,10 @@
   // line at the indentation the language rules give.
   var ELECTRIC = {
     verilog: /^(end\w*|join\w*|else\b|begin\b|\))/,
-    vhdl: /^(end\b|elsif\b|else\b|when\b|begin\b|\))/i
+    vhdl: /^(end\b|elsif\b|else\b|when\b|begin\b|\))/i,
+    cpp: /^(\}|\)|else\b|case\b|default\b|#)/
   };
+  var ACE_MODE = { verilog: "verilog", vhdl: "vhdl", cpp: "c_cpp" };
   function smartNewline(ed) {
     var sess = ed.session;
     if (!ed.selection.isEmpty()) sess.remove(ed.getSelectionRange());
@@ -142,10 +144,11 @@
     }
     if (!editor) init(args, theme);
     applyTheme(theme);
-    var newLang = (args.language || "verilog").toLowerCase() === "vhdl" ? "vhdl" : "verilog";
+    var req = (args.language || "verilog").toLowerCase();
+    var newLang = req === "vhdl" ? "vhdl" : (/^(hls|cpp|c|c\+\+)$/.test(req) ? "cpp" : "verilog");
     if (newLang !== lang || !editor.session.getMode().$id || editor.session.getMode().$id === "ace/mode/text") {
       lang = newLang;
-      editor.session.setMode("ace/mode/" + lang);
+      editor.session.setMode("ace/mode/" + ACE_MODE[lang]);
     }
     if (args.rev !== rev) {               // new text from Python (example / upload / first load)
       rev = args.rev;
